@@ -2,6 +2,7 @@
 
 ## 📘 版本目录
 
+- [v0.6.3](#v063)
 - [v0.6.2](#v062)
 - [v0.6.1](#v061)
 - [v0.6.0](#v060)
@@ -20,6 +21,27 @@
 - [v0.1.2](#v012)
 - [v0.1.1](#v011)
 - [v0.1.0](#v010)
+
+## v0.6.3
+
+本补丁将下载任务页升级为四维排除式联动筛选并新增来源与字幕组筛选，支持下载任务右键导出原始 `.torrent` 种子文件、不同来源站点徽章独立配色，以及总览页待处理 RSS 条目的重解析、人工补录、忽略与多集合集自动评估下载。
+
+### ✨ 新增与改进
+
+- **下载任务页四维排除式联动筛选与来源/字幕组筛选**：将下载任务页筛选统一为状态、来源、字幕语言、字幕组四个维度的排除式多选（默认全选，仅记录取消勾选的排除项，新出现的值天然默认展示），各维度交叉联动计算候选项与实时计数（仅展示当前匹配数大于 0 的选项），均支持「全选」「全不选」且浮层互斥打开，字幕组超过 8 项时提供面板内关键词搜索。`DownloadTaskFilterStore` 新增排除状态存储键（`Downloads.ExcludedStatusFilter`），兼容读取旧键 `Downloads.StatusFilter` 并自动折算为排除集合平滑过渡。
+- **下载任务右键菜单导出 `.torrent` 种子文件**：为已持久化原始种子数据的下载任务在右键菜单新增「导出 .torrent」入口，后端新增需登录鉴权的 `GET /downloads/{id:guid}/torrent` 端点，返回 `application/x-bittorrent` 与清理非法路径字符后的 `.torrent` 文件名，并设置 `Cache-Control: no-store` 以避免私有 tracker passkey 落盘到代理缓存。
+- **待处理 RSS 条目重解析、人工补录、忽略与多集合集自动评估下载**：总览页待处理条目列表新增单条与「全部重新解析」（`FeedItemEvaluator.ReevaluateAsync` / `ReevaluateAllNeedsAttentionAsync`）、内联「编辑处理」人工补录（打开编辑表单时即时用当前 `AniParser` 解析回填可识别字段，支持补录 Subject ID、单集/多集、集数或起止集数、字幕组、语言、分辨率后重新评估）及「忽略」（`IgnoreAsync` 标记 `Rejected` 并移出待处理列表）。同时取消 `CandidateEligibilityPolicy` 对多集合集（`MultipleEpisode`）的默认人工拦截，改按允许分辨率等硬性规则自动评估；通过后自动下载种子并按包内逐文件集数走统一逐集裁决登记下载任务（全部落选时记录终止任务承担同 hash 查重并标记组内落选）。
+- **下载来源站点徽章独立配色**：下载任务列表与详情页的来源站点徽章（`.site-source-badge`）按 `data-site-source` 为 `anibt`、`byrbt`、`mikan`、`u2`、`tjupt` 区分独立配色，并同步适配深色主题与未知来源默认样式。
+
+### 🧪 测试与文档
+
+- 补充四维排除式联动筛选与旧键兼容折算（`DownloadTaskFilterStoreTests`、`DownloadTaskFilterTests`、`DownloadTaskQueriesFilterTests`、`DownloadTasksPageViewModelTests`）、多集合集资格策略与待处理 RSS 条目重解析/人工补录/忽略（`CandidateEligibilityPolicyTests`、`SubscriptionRefreshTests`）及 `.torrent` 导出文件名清理与空值回退（`DownloadTaskQueriesVirtualListTests`）等回归测试，并将 `README.md` 升级说明与镜像示例同步至 `0.6.3`。
+- 2026-12-04 在 .NET 11 下以 Release 配置复验，1458 项回归测试通过，0 失败、0 跳过；真机 E2E 验收场景本轮未运行。
+
+### ⚠️ 升级说明与已知边界
+
+- 本版无数据库结构迁移；从 0.6.2 升级可直接替换程序，仍建议升级前停止旧实例并备份整个 `config/` 目录，MySQL 部署另需备份数据库，不要让新旧实例同时写入同一数据库。回退时恢复升级前的数据库和配套配置、密钥，不能只切换回旧镜像。
+- 四维联动筛选、来源徽章配色、待处理 RSS 条目重解析/人工补录/忽略、多集合集自动评估下载以及 `.torrent` 导出等改动已通过单元与桩回归覆盖，浏览器与真机 qBittorrent / MySQL 场景尚待实测验证。发现异常请在 GitHub 反馈。
 
 ## v0.6.2
 
