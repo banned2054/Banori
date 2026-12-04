@@ -244,7 +244,7 @@ public sealed class DownloadTasksPageViewModelTests
         vm.ToggleSelectAll();
         Assert.Equal(100, vm.SelectedCount);
 
-        await vm.SetStatusFilterAsync([DownloadStatusFilterGroup.Failed]);
+        await vm.ToggleStatusFilterAsync(DownloadStatusFilterGroup.Completed);
         Assert.Multiple(() => Assert.Equal(2, vm.TotalCount), () => Assert.Equal(2, vm.Tasks.Count));
         vm.ToggleSelectAll();
         Assert.Equal(102, vm.SelectedCount);
@@ -368,7 +368,7 @@ public sealed class DownloadTasksPageViewModelTests
     }
 
     [Fact]
-    public async Task StatusFilter_DefaultsToAllGroups_AndUncheckingAllShowsNothing()
+    public async Task StatusFilter_ShowsOnlyExistingStatuses_AndNewStatusDefaultsToChecked()
     {
         using var harness = await DownloadServiceTests.CreateHarnessForPageTestsAsync();
         await DownloadTaskListTestSeed.SeedAsync(harness,
@@ -379,7 +379,9 @@ public sealed class DownloadTasksPageViewModelTests
         ]);
         var vm = CreateViewModel(harness);
         await vm.LoadAsync();
-        Assert.Multiple(() => Assert.Equal(DownloadStatusFilter.Choices.Count, vm.StatusFilter.Count),
+        Assert.Multiple(() => Assert.Empty(vm.ExcludedStatusGroups),
+                        () => Assert.Equal(2, vm.AvailableStatusGroups.Count),
+                        () => Assert.Equal(2, vm.CheckedStatusCount),
                         () => Assert.False(vm.StatusFilterActive),
                         () => Assert.False(vm.HasActiveFilters),
                         () => Assert.Equal(2, vm.TotalCount));
@@ -387,56 +389,141 @@ public sealed class DownloadTasksPageViewModelTests
         // 只取消一个状态：其余分组保持勾选，等于排除该状态，不必把其他分组全勾上。
         await vm.ToggleStatusFilterAsync(DownloadStatusFilterGroup.Failed);
         Assert.Multiple(() => Assert.True(vm.StatusFilterActive),
+                        () => Assert.Equal(1, vm.CheckedStatusCount),
+                        () => Assert.Equal(2, vm.AvailableStatusGroups.Count),
                         () => Assert.True(vm.HasActiveFilters),
                         () => Assert.Equal(1, vm.TotalCount),
                         () => Assert.Equal("Filter - 完成", Assert.Single(vm.Tasks).NamingSnapshot));
 
-        // 全不勾选就是全都不要，而不是“不筛选”。
+        // 全不勾选把当前可见状态全部加入排除集合，列表清空。
         await vm.DeselectAllStatusesAsync();
         Assert.Multiple(() => Assert.Empty(vm.Tasks),
                         () => Assert.Equal(0, vm.TotalCount),
+                        () => Assert.Equal(0, vm.CheckedStatusCount),
                         () => Assert.True(vm.HasActiveFilters));
 
+        // 出现一个此前不存在的新状态：不在排除集合里，天然默认勾选并显示。
+        await DownloadTaskListTestSeed.SeedAsync(harness,
+        [
+            DownloadTaskListTestSeed.NewTask("Filter - 新下载中", DownloadTaskListTestSeed.At(2),
+                                             DownloadTaskStatus.Downloading)
+        ]);
+        await vm.RefreshFallbackAsync();
+        Assert.Multiple(() => Assert.Equal(3, vm.AvailableStatusGroups.Count),
+                        () => Assert.True(vm.IsStatusChecked(DownloadStatusFilterGroup.Downloading)),
+                        () => Assert.Equal(1, vm.CheckedStatusCount),
+                        () => Assert.Equal("Filter - 新下载中", Assert.Single(vm.Tasks).NamingSnapshot));
+
         await vm.SelectAllStatusesAsync();
-        Assert.Multiple(() => Assert.Equal(2, vm.TotalCount),
+        Assert.Multiple(() => Assert.Equal(3, vm.TotalCount),
+                        () => Assert.Empty(vm.ExcludedStatusGroups),
                         () => Assert.False(vm.HasActiveFilters));
     }
 
     [Fact]
-    public async Task StatusFilter_PersistsAcrossPageReload_IncludingEmptySelection()
+    public async Task StatusFilter_PersistsAcrossPageReload_WhileOtherDimensionsStaySessionOnly()
     {
         using var harness = await DownloadServiceTests.CreateHarnessForPageTestsAsync();
         await DownloadTaskListTestSeed.SeedAsync(harness, [
-            DownloadTaskListTestSeed.NewTask("Reload - 完成", DownloadTaskListTestSeed.At(0)),
+            DownloadTaskListTestSeed.NewTask("Reload - 完成", DownloadTaskListTestSeed.At(0),
+                                             ingredients : DownloadTaskListTestSeed.Ingredients("LoliHouse", "简"),
+                                             siteSource : "mikan"),
             DownloadTaskListTestSeed.NewTask("Reload - 失败", DownloadTaskListTestSeed.At(1),
-                                             DownloadTaskStatus.Failed)
+                                             DownloadTaskStatus.Failed,
+                                             ingredients : DownloadTaskListTestSeed.Ingredients("VCB-Studio", "繁"),
+                                             siteSource : "byrbt")
         ]);
         var first = CreateViewModel(harness);
         await first.LoadAsync();
-        await first.SetStatusFilterAsync([DownloadStatusFilterGroup.Failed]);
-        Assert.Equal("Reload - 失败", Assert.Single(first.Tasks).NamingSnapshot);
+        await first.ToggleStatusFilterAsync(DownloadStatusFilterGroup.Completed);
+        await first.ToggleSiteSourceFilterAsync("byrbt");
+        Assert.Equal(0, first.TotalCount);
 
-        // 刷新页面 = 新页面状态重新加载：恢复已保存的勾选，而不是回到全选。
+        // 刷新页面：仅恢复状态排除（隐藏 Completed），来源/语言/字幕组回到默认全选。
         var reloaded = CreateViewModel(harness);
         await reloaded.LoadAsync();
-        Assert.Multiple(() => Assert.True(reloaded.StatusFilter.SetEquals([DownloadStatusFilterGroup.Failed])),
+        Assert.Multiple(() => Assert.True(reloaded.ExcludedStatusGroups.SetEquals([DownloadStatusFilterGroup.Completed])),
+                        () => Assert.Empty(reloaded.ExcludedSiteSources),
                         () => Assert.True(reloaded.StatusFilterActive),
+                        () => Assert.False(reloaded.SiteSourceFilterActive),
                         () => Assert.Equal("Reload - 失败", Assert.Single(reloaded.Tasks).NamingSnapshot));
 
-        // “全不勾选”也是需要保存的明确状态，刷新后不能退化成“不筛选”。
+        // 全不勾选后刷新：当前存在的两个状态均保持未勾选。
         await reloaded.DeselectAllStatusesAsync();
         var emptyReload = CreateViewModel(harness);
         await emptyReload.LoadAsync();
-        Assert.Multiple(() => Assert.Empty(emptyReload.StatusFilter),
+        Assert.Multiple(() => Assert.Equal(0, emptyReload.CheckedStatusCount),
                         () => Assert.True(emptyReload.StatusFilterActive),
                         () => Assert.Equal(0, emptyReload.TotalCount));
 
-        // 清除筛选写回全选：再次刷新回到全部任务。
+        // 清除筛选写回空排除集合：再次刷新回到全部任务。
         await emptyReload.ClearFiltersAsync();
         var cleared = CreateViewModel(harness);
         await cleared.LoadAsync();
-        Assert.Multiple(() => Assert.Equal(DownloadStatusFilter.Choices.Count, cleared.StatusFilter.Count),
+        Assert.Multiple(() => Assert.Empty(cleared.ExcludedStatusGroups),
+                        () => Assert.False(cleared.StatusFilterActive),
                         () => Assert.Equal(2, cleared.TotalCount));
+    }
+
+    [Fact]
+    public async Task HiddenPersistedExclusionWithZeroMatches_DoesNotShowActiveFilter_UntilMatchingTaskAppears()
+    {
+        using var harness = await DownloadServiceTests.CreateHarnessForPageTestsAsync();
+        var settingStore =
+            (MemoryApplicationSettingStore)harness.Provider.GetRequiredService<IApplicationSettingStore>();
+        await new DownloadTaskFilterStore(settingStore).SaveExcludedStatusGroupsAsync(
+            new HashSet<DownloadStatusFilterGroup> { DownloadStatusFilterGroup.Replaced });
+        await DownloadTaskListTestSeed.SeedAsync(harness,
+        [
+            DownloadTaskListTestSeed.NewTask("Active - 完成", DownloadTaskListTestSeed.At(0))
+        ]);
+        var vm = CreateViewModel(harness);
+        await vm.LoadAsync();
+
+        // 当前库里没有「已替换」任务：面板只显示「已完成」，按钮不误报收窄，也不显示清除筛选。
+        Assert.Multiple(() => Assert.Single(vm.AvailableStatusGroups),
+                        () => Assert.False(vm.StatusFilterActive),
+                        () => Assert.False(vm.HasActiveFilters),
+                        () => Assert.Equal(1, vm.TotalCount));
+
+        // 之后出现「已替换」任务：按全局表记忆保持未勾选，面板显示并高亮按钮。
+        await DownloadTaskListTestSeed.SeedAsync(harness,
+        [
+            DownloadTaskListTestSeed.NewTask("Active - 已替换", DownloadTaskListTestSeed.At(1),
+                                             DownloadTaskStatus.Replaced)
+        ]);
+        await vm.RefreshFallbackAsync();
+        Assert.Multiple(() => Assert.Equal(2, vm.AvailableStatusGroups.Count),
+                        () => Assert.False(vm.IsStatusChecked(DownloadStatusFilterGroup.Replaced)),
+                        () => Assert.Equal(1, vm.CheckedStatusCount),
+                        () => Assert.True(vm.StatusFilterActive),
+                        () => Assert.True(vm.HasActiveFilters),
+                        () => Assert.Equal(1, vm.TotalCount));
+    }
+
+    [Fact]
+    public async Task OverlappingExclusionsHidingAllTasks_StillReportHasActiveFilters()
+    {
+        using var harness = await DownloadServiceTests.CreateHarnessForPageTestsAsync();
+        await DownloadTaskListTestSeed.SeedAsync(harness,
+        [
+            DownloadTaskListTestSeed.NewTask("Overlap - 唯一", DownloadTaskListTestSeed.At(0),
+                                             DownloadTaskStatus.Replaced,
+                                             siteSource : "byrbt")
+        ]);
+        var vm = CreateViewModel(harness);
+        await vm.LoadAsync();
+
+        await vm.ToggleStatusFilterAsync(DownloadStatusFilterGroup.Replaced);
+        await vm.ToggleSiteSourceFilterAsync("byrbt");
+
+        Assert.Multiple(() => Assert.Equal(0, vm.TotalCount),
+                        () => Assert.Equal(1, vm.UnfilteredTotalCount),
+                        () => Assert.True(vm.HasActiveFilters));
+
+        await vm.ClearFiltersAsync();
+        Assert.Multiple(() => Assert.Equal(1, vm.TotalCount),
+                        () => Assert.False(vm.HasActiveFilters));
     }
 
     [Fact]
@@ -470,21 +557,19 @@ public sealed class DownloadTasksPageViewModelTests
         ]);
         var settingStore =
             (MemoryApplicationSettingStore)harness.Provider.GetRequiredService<IApplicationSettingStore>();
-        await new DownloadTaskFilterStore(settingStore).SaveStatusGroupsAsync(new HashSet<DownloadStatusFilterGroup>
-        {
-            DownloadStatusFilterGroup.Completed
-        });
+        await new DownloadTaskFilterStore(settingStore).SaveExcludedStatusGroupsAsync(
+            new HashSet<DownloadStatusFilterGroup> { DownloadStatusFilterGroup.Failed });
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         settingStore.GetGate = gate.Task;
         var vm        = CreateViewModel(harness);
         var firstLoad = vm.LoadAsync();
 
         // 已保存筛选的读取还在途时用户改了勾选：慢请求晚到不得把新选择覆盖回旧值。
-        await vm.SetStatusFilterAsync([DownloadStatusFilterGroup.Failed]);
+        await vm.SetExcludedStatusGroupsAsync([DownloadStatusFilterGroup.Completed]);
         gate.SetResult();
         await firstLoad.WaitAsync(Timeout);
 
-        Assert.Multiple(() => Assert.True(vm.StatusFilter.SetEquals([DownloadStatusFilterGroup.Failed])),
+        Assert.Multiple(() => Assert.True(vm.ExcludedStatusGroups.SetEquals([DownloadStatusFilterGroup.Completed])),
                         () => Assert.Equal("Race - 失败", Assert.Single(vm.Tasks).NamingSnapshot));
     }
 
@@ -498,10 +583,8 @@ public sealed class DownloadTasksPageViewModelTests
         ]);
         var settingStore =
             (MemoryApplicationSettingStore)harness.Provider.GetRequiredService<IApplicationSettingStore>();
-        await new DownloadTaskFilterStore(settingStore).SaveStatusGroupsAsync(new HashSet<DownloadStatusFilterGroup>
-        {
-            DownloadStatusFilterGroup.Failed
-        });
+        await new DownloadTaskFilterStore(settingStore).SaveExcludedStatusGroupsAsync(
+            new HashSet<DownloadStatusFilterGroup> { DownloadStatusFilterGroup.Completed });
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         settingStore.GetGate = gate.Task;
         var vm = CreateViewModel(harness);
@@ -513,7 +596,7 @@ public sealed class DownloadTasksPageViewModelTests
         gate.SetResult();
         await Task.WhenAll(firstLoad, secondLoad).WaitAsync(Timeout);
 
-        Assert.Multiple(() => Assert.True(vm.StatusFilter.SetEquals([DownloadStatusFilterGroup.Failed])),
+        Assert.Multiple(() => Assert.True(vm.ExcludedStatusGroups.SetEquals([DownloadStatusFilterGroup.Completed])),
                         () => Assert.Equal("Load - 失败", Assert.Single(vm.Tasks).NamingSnapshot));
     }
 
@@ -528,17 +611,18 @@ public sealed class DownloadTasksPageViewModelTests
         var settingStore =
             (MemoryApplicationSettingStore)harness.Provider.GetRequiredService<IApplicationSettingStore>();
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        settingStore.SetGates[DownloadTaskFilterStore.StatusGroupsKey] = (1, release.Task);
+        settingStore.SetGates[DownloadTaskFilterStore.ExcludedStatusGroupsKey] = (1, release.Task);
         var vm = CreateViewModel(harness);
         await vm.LoadAsync();
 
         // 第一次写入未完成时继续勾选：第二次保存必须排在后面，较早的选择不能晚于较新的选择落库。
-        var first  = vm.SetStatusFilterAsync([DownloadStatusFilterGroup.Failed]);
-        var second = vm.SetStatusFilterAsync([DownloadStatusFilterGroup.Lost]);
+        var first  = vm.SetExcludedStatusGroupsAsync([DownloadStatusFilterGroup.Failed]);
+        var second = vm.SetExcludedStatusGroupsAsync([DownloadStatusFilterGroup.Lost]);
         release.SetResult();
         await Task.WhenAll(first, second).WaitAsync(Timeout);
 
-        var writes = settingStore.SetValues.Where(entry => entry.Key == DownloadTaskFilterStore.StatusGroupsKey)
+        var writes = settingStore.SetValues
+                                 .Where(entry => entry.Key == DownloadTaskFilterStore.ExcludedStatusGroupsKey)
                                  .Select(entry => entry.Value).ToArray();
         Assert.Multiple(() => Assert.Equal(2, writes.Length),
                         () => Assert.Contains("Failed", writes[0]),
@@ -662,16 +746,16 @@ public sealed class DownloadTasksPageViewModelTests
         var vm = CreateViewModel(harness);
         await vm.LoadAsync();
 
-        // 缺种任务保留 Completed，但必须能只勾「丢失」找到；普通完成任务不混入。
-        await vm.SetStatusFilterAsync([DownloadStatusFilterGroup.Lost]);
+        // 缺种任务保留 Completed，但必须能只保留「丢失」找到；普通完成任务不混入。
+        await vm.SetExcludedStatusGroupsAsync([DownloadStatusFilterGroup.Completed]);
         Assert.Multiple(() => Assert.Equal(1, vm.TotalCount),
                         () => Assert.Equal(missing.Id, Assert.Single(vm.Tasks).Id));
 
-        // 同一任务同时命中 Completed 与 Lost 两个 OR 分支，列表与总数都只能算一次。
-        await vm.SetStatusFilterAsync([DownloadStatusFilterGroup.Completed]);
+        // 同一任务同时命中 Completed 与 Lost 两个分支，列表与总数都只能算一次。
+        await vm.SetExcludedStatusGroupsAsync([DownloadStatusFilterGroup.Lost]);
         Assert.Equal(2, vm.TotalCount);
 
-        await vm.SetStatusFilterAsync([DownloadStatusFilterGroup.Completed, DownloadStatusFilterGroup.Lost]);
+        await vm.SetExcludedStatusGroupsAsync([]);
         Assert.Multiple(() => Assert.Equal(2, vm.TotalCount),
                         () => Assert.Equal(2, vm.Tasks.Count),
                         () => Assert.Equal(2, vm.Tasks.Select(task => task.Id).Distinct().Count()),

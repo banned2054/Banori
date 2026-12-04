@@ -5,13 +5,11 @@ using Banori.Data;
 using Banori.Features.Settings;
 using Banori.Integrations.Qbittorrent;
 using Microsoft.EntityFrameworkCore;
-using System.Linq.Expressions;
-using System.Reflection;
 using System.Text;
 
 namespace Banori.Features.Downloads;
 
-/// <summary>下载任务列表的只读投影查询：筛选与计数在 SQL 端完成后分页，展示不依赖登记编排与下载执行的客户端。</summary>
+/// <summary>下载任务列表的只读投影查询：搜索在 SQL 端完成后单趟计算四维联动候选项与有序 ID，展示不依赖登记编排与下载执行的客户端。</summary>
 public sealed class DownloadTaskQueries(
     IDbContextFactory<ApplicationDbContext> dbContextFactory,
     ManageQbittorrentSettings?              qbittorrentSettings   = null,
@@ -20,44 +18,27 @@ public sealed class DownloadTaskQueries(
     /// <summary>LIKE 转义符：用户输入中的 %、_ 与反斜杠按字面匹配，不当作通配符。</summary>
     private const string LikeEscape = "\\";
 
-    /// <summary>
-    ///     校验未确认意图的 JSON 片段（Web 默认序列化的 step 值）：未确认是暂停状态但展示通常归
-    ///     「准备与校验中」，校验意图存 JSON 无法直接查询，用该片段做最小口径的 SQL 归属判断；
-    ///     保留人工暂停的未确认任务例外，按暂停桶归属。
-    /// </summary>
-    private const string UnconfirmedIntentPattern = "%\"step\":\"Unconfirmed\"%";
-
-    /// <summary>要素 JSON 中语言键的前缀模式；整串不被匹配即视为无语言任务。</summary>
-    private const string LanguageKeyPrefixPattern = "%\"language\":\"%";
-
-    private static readonly MethodInfo LikeMethod =
-        typeof(DbFunctionsExtensions).GetMethod(nameof(DbFunctionsExtensions.Like),
-                                                [typeof(DbFunctions), typeof(string), typeof(string), typeof(string)])!;
-
     public async Task<DownloadTaskListPage> ListAsync(
         DownloadTaskListFilter filter, CancellationToken cancellationToken = default)
     {
         await using var db         = await dbContextFactory.CreateDbContextAsync(cancellationToken);
         var             pageSize   = Math.Clamp(filter.PageSize, 1, 200);
-        var             languages  = await ListLanguagesAsync(db, cancellationToken);
-        var             orderedIds = await QueryOrderedIdsAsync(db, filter, cancellationToken);
-        var             totalCount = orderedIds.Count;
+        var             snapshot   = await QuerySnapshotAsync(db, filter, cancellationToken);
+        var             totalCount = snapshot.TaskIds.Count;
         var             pageCount  = Math.Max(1, (int)Math.Ceiling(totalCount / (double)pageSize));
         var             page       = Math.Clamp(filter.Page, 1, pageCount);
-        if (totalCount == 0) return new DownloadTaskListPage([], page, pageSize, 0, languages);
+        if (totalCount == 0) return new DownloadTaskListPage([], page, pageSize, 0, snapshot.Facets);
 
-        var pageIds = orderedIds.Skip((page - 1) * pageSize).Take(pageSize).ToArray();
+        var pageIds = snapshot.TaskIds.Skip((page - 1) * pageSize).Take(pageSize).ToArray();
         var items   = await LoadSummariesByIdsAsync(db, pageIds, cancellationToken);
-        return new DownloadTaskListPage(items, page, pageSize, totalCount, languages);
+        return new DownloadTaskListPage(items, page, pageSize, totalCount, snapshot.Facets);
     }
 
     public async Task<DownloadTaskIndexSnapshot> ListIdsAsync(
         DownloadTaskListFilter filter, CancellationToken cancellationToken = default)
     {
-        await using var db         = await dbContextFactory.CreateDbContextAsync(cancellationToken);
-        var             languages  = await ListLanguagesAsync(db, cancellationToken);
-        var             orderedIds = await QueryOrderedIdsAsync(db, filter, cancellationToken);
-        return new DownloadTaskIndexSnapshot(orderedIds, languages);
+        await using var db = await dbContextFactory.CreateDbContextAsync(cancellationToken);
+        return await QuerySnapshotAsync(db, filter, cancellationToken);
     }
 
     public async Task<IReadOnlyList<DownloadTaskView>> GetSummariesByIdsAsync(
@@ -75,17 +56,18 @@ public sealed class DownloadTaskQueries(
         return (await LoadSummariesByIdsAsync(db, [taskId], cancellationToken)).SingleOrDefault();
     }
 
-    private async Task<List<Guid>> QueryOrderedIdsAsync(
+    private async Task<DownloadTaskIndexSnapshot> QuerySnapshotAsync(
         ApplicationDbContext db, DownloadTaskListFilter filter, CancellationToken cancellationToken)
     {
-        var query = ApplyFilters(db.DownloadTasks.AsNoTracking(), filter);
+        var hasSearch = filter.SearchText.Trim().Length > 0;
+        var query     = ApplySearch(db.DownloadTasks.AsNoTracking(), filter.SearchText);
 
-        // SQLite 不支持 DateTimeOffset 的 ORDER BY 与比较，且默认排序需结合择优规则，
-        // 取匹配行的轻量键集在内存中按多列优先级稳定排序。筛选始终在 SQL 端完成。
+        // SQLite 不支持 DateTimeOffset 的 ORDER BY 与比较，且排序与四维交叉联动计数都需读取
+        // 轻量字段与命名要素：搜索在 SQL 端完成后单趟投影，一次解析要素 JSON 同时产出有序 ID 与候选项。
         var selectionRules = selectionRuleSettings is null
             ? null
             : await selectionRuleSettings.GetAsync(cancellationToken);
-        var rawKeys = await query.Select(task => new
+        var rawRows = await query.Select(task => new
                                   {
                                       task.Id,
                                       SubjectName = task.Subject == null
@@ -98,23 +80,202 @@ public sealed class DownloadTaskQueries(
                                       task.Episode,
                                       task.NamingIngredients,
                                       task.Version,
-                                      task.CreatedAtUtc
+                                      task.CreatedAtUtc,
+                                      task.SiteSource,
+                                      task.Status,
+                                      task.IsUserPaused,
+                                      task.IsSystemPaused,
+                                      task.LastObservedCategory,
+                                      task.VerificationIntent,
+                                      task.TorrentMissingAtUtc
                                   })
                                   .ToListAsync(cancellationToken);
-        if (rawKeys.Count == 0) return [];
+        var unfilteredTotalCount = hasSearch
+            ? await db.DownloadTasks.AsNoTracking().CountAsync(cancellationToken)
+            : rawRows.Count;
+        if (rawRows.Count == 0)
+            return new DownloadTaskIndexSnapshot([], new DownloadTaskFilterFacets([], [], [], [], unfilteredTotalCount));
 
-        var keys = rawKeys.Select(row => BuildSortKey(row.Id,
-                                                      row.SubjectName,
-                                                      row.NamingSnapshot,
-                                                      row.FeedTitle,
-                                                      row.Episode,
-                                                      row.NamingIngredients,
-                                                      row.Version,
-                                                      row.CreatedAtUtc,
-                                                      selectionRules))
-                          .ToList();
+        var excludedStatuses = filter.ExcludedStatusGroups;
+        var excludedSources = filter.ExcludedSiteSources.Count == 0
+            ? null
+            : new HashSet<string>(filter.ExcludedSiteSources, StringComparer.OrdinalIgnoreCase);
+        var excludedLanguages = filter.ExcludedLanguages.Count == 0
+            ? null
+            : new HashSet<string>(filter.ExcludedLanguages, StringComparer.Ordinal);
+        var excludedGroups = filter.ExcludedSubtitleGroups.Count == 0
+            ? null
+            : new HashSet<string>(filter.ExcludedSubtitleGroups, StringComparer.OrdinalIgnoreCase);
+
+        var statusCounts    = new Dictionary<DownloadStatusFilterGroup, int>();
+        var sourceCounts    = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var sourceDisplay   = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var languageCounts  = new Dictionary<string, int>(StringComparer.Ordinal);
+        var groupCounts     = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var groupDisplay    = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var keys            = new List<SortKey>(rawRows.Count);
+
+        foreach (var row in rawRows)
+        {
+            var ingredients = TorrentNamingIngredients.FromJson(row.NamingIngredients);
+            var rawLanguage = ingredients?.Language;
+            var language    = string.IsNullOrWhiteSpace(rawLanguage) ? null : rawLanguage;
+            var rawGroup    = ingredients?.Group;
+            var group = string.IsNullOrWhiteSpace(rawGroup) ||
+                        string.Equals(rawGroup, rawLanguage, StringComparison.OrdinalIgnoreCase)
+                ? null
+                : rawGroup;
+
+            var sourceKey   = string.IsNullOrWhiteSpace(row.SiteSource) ? string.Empty : row.SiteSource.Trim();
+            var languageKey = language ?? string.Empty;
+            var groupKey    = group    ?? string.Empty;
+
+            var primaryStatus = StatusGroupOf(row.Status, row.IsUserPaused, row.IsSystemPaused,
+                                              row.LastObservedCategory, row.VerificationIntent);
+            var isMissingCompleted = row.Status == DownloadTaskStatus.Completed && row.TorrentMissingAtUtc != null;
+            var statusMatch = excludedStatuses.Count == 0 ||
+                              (isMissingCompleted
+                                  ? !excludedStatuses.Contains(DownloadStatusFilterGroup.Completed) ||
+                                    !excludedStatuses.Contains(DownloadStatusFilterGroup.Lost)
+                                  : !excludedStatuses.Contains(primaryStatus));
+            var sourceMatch   = excludedSources   is null || !excludedSources.Contains(sourceKey);
+            var languageMatch = excludedLanguages is null || !excludedLanguages.Contains(languageKey);
+            var groupMatch    = excludedGroups    is null || !excludedGroups.Contains(groupKey);
+
+            // 各维度候选项按“排除自身筛选、套用其余筛选与搜索词”交叉联动统计。
+            if (sourceMatch && languageMatch && groupMatch)
+            {
+                Increment(statusCounts, primaryStatus);
+                if (isMissingCompleted) Increment(statusCounts, DownloadStatusFilterGroup.Lost);
+            }
+
+            if (statusMatch && languageMatch && groupMatch)
+            {
+                Increment(sourceCounts, sourceKey);
+                sourceDisplay.TryAdd(sourceKey, sourceKey);
+            }
+
+            if (statusMatch && sourceMatch && groupMatch)
+                Increment(languageCounts, languageKey);
+
+            if (statusMatch && sourceMatch && languageMatch)
+            {
+                Increment(groupCounts, groupKey);
+                groupDisplay.TryAdd(groupKey, groupKey);
+            }
+
+            if (statusMatch && sourceMatch && languageMatch && groupMatch)
+                keys.Add(BuildSortKey(row.Id,
+                                      row.SubjectName,
+                                      row.NamingSnapshot,
+                                      row.FeedTitle,
+                                      row.Episode,
+                                      group,
+                                      language,
+                                      row.Version,
+                                      row.CreatedAtUtc,
+                                      selectionRules));
+        }
+
         keys.Sort(new SortKeyComparer(filter.SortColumn, filter.SortDescending, selectionRules));
-        return keys.Select(key => key.Id).ToList();
+        var orderedIds = keys.Select(key => key.Id).ToList();
+        var facets = BuildFacets(statusCounts, sourceCounts, sourceDisplay, languageCounts,
+                                 groupCounts, groupDisplay, selectionRules, unfilteredTotalCount);
+        return new DownloadTaskIndexSnapshot(orderedIds, facets);
+    }
+
+    private static void Increment<TKey>(Dictionary<TKey, int> counts, TKey key) where TKey : notnull =>
+        counts[key] = counts.GetValueOrDefault(key) + 1;
+
+    /// <summary>
+    ///     与 DownloadStatusFilter.GroupOf(view.Phase) 保持同一归组口径（由等价性测试锁定一致）：
+    ///     准备暂停、隔离与未确认校验归「准备与校验中」，人工暂停优先归「已暂停」，
+    ///     确认缺种的已完成任务在调用侧额外计入「丢失」。
+    /// </summary>
+    private static DownloadStatusFilterGroup StatusGroupOf(
+        DownloadTaskStatus          status,
+        bool                        isUserPaused,
+        bool                        isSystemPaused,
+        QbittorrentTorrentCategory? lastObservedCategory,
+        string?                     verificationIntent)
+    {
+        switch (status)
+        {
+            case DownloadTaskStatus.PendingSubmit : return DownloadStatusFilterGroup.WaitingSubmit;
+            case DownloadTaskStatus.Submitting    : return DownloadStatusFilterGroup.WaitingAddConfirm;
+            case DownloadTaskStatus.Completed     : return DownloadStatusFilterGroup.Completed;
+            case DownloadTaskStatus.Failed        : return DownloadStatusFilterGroup.Failed;
+            case DownloadTaskStatus.Lost          : return DownloadStatusFilterGroup.Lost;
+            case DownloadTaskStatus.Replaced      : return DownloadStatusFilterGroup.Replaced;
+            case DownloadTaskStatus.Downloading :
+                return isSystemPaused || lastObservedCategory == QbittorrentTorrentCategory.Checking
+                    ? DownloadStatusFilterGroup.PreparingChecking
+                    : DownloadStatusFilterGroup.Downloading;
+            case DownloadTaskStatus.Paused :
+            {
+                var step = string.IsNullOrWhiteSpace(verificationIntent)
+                    ? null
+                    : DownloadVerificationIntent.FromJson(verificationIntent)?.Step;
+                if (step == DownloadVerificationStep.Unconfirmed)
+                    return isUserPaused
+                        ? DownloadStatusFilterGroup.Paused
+                        : DownloadStatusFilterGroup.PreparingChecking;
+                if (step is null && lastObservedCategory == QbittorrentTorrentCategory.Checking)
+                    return DownloadStatusFilterGroup.PreparingChecking;
+                return DownloadStatusFilterGroup.Paused;
+            }
+            default : return DownloadStatusFilterGroup.Replaced;
+        }
+    }
+
+    private static DownloadTaskFilterFacets BuildFacets(
+        Dictionary<DownloadStatusFilterGroup, int> statusCounts,
+        Dictionary<string, int>                    sourceCounts,
+        Dictionary<string, string>                 sourceDisplay,
+        Dictionary<string, int>                    languageCounts,
+        Dictionary<string, int>                    groupCounts,
+        Dictionary<string, string>                 groupDisplay,
+        SelectionRuleConfig?                       selectionRules,
+        int                                        unfilteredTotalCount)
+    {
+        var statusOptions = new List<DownloadFilterOption<DownloadStatusFilterGroup>>(statusCounts.Count);
+        foreach (var group in DownloadStatusFilter.Choices)
+            if (statusCounts.TryGetValue(group, out var count) && count > 0)
+                statusOptions.Add(new DownloadFilterOption<DownloadStatusFilterGroup>(group, count));
+
+        var knownLabels   = new HashSet<string>(TorrentSiteSource.AllLabels, StringComparer.OrdinalIgnoreCase);
+        var sourceOptions = new List<DownloadFilterOption<string>>(sourceCounts.Count);
+        foreach (var label in TorrentSiteSource.AllLabels)
+            if (sourceCounts.TryGetValue(label, out var count) && count > 0)
+                sourceOptions.Add(new DownloadFilterOption<string>(label, count));
+        foreach (var pair in sourceCounts
+                            .Where(pair => pair.Key.Length > 0 && pair.Value > 0 && !knownLabels.Contains(pair.Key))
+                            .OrderBy(pair => sourceDisplay[pair.Key], StringComparer.OrdinalIgnoreCase))
+            sourceOptions.Add(new DownloadFilterOption<string>(sourceDisplay[pair.Key], pair.Value));
+        if (sourceCounts.TryGetValue(string.Empty, out var emptySourceCount) && emptySourceCount > 0)
+            sourceOptions.Add(new DownloadFilterOption<string>(string.Empty, emptySourceCount));
+
+        var languageOptions = languageCounts
+                             .Where(pair => pair.Key.Length > 0 && pair.Value > 0)
+                             .OrderByDescending(pair => pair.Value)
+                             .ThenBy(pair => pair.Key, StringComparer.Ordinal)
+                             .Select(pair => new DownloadFilterOption<string>(pair.Key, pair.Value))
+                             .ToList();
+        if (languageCounts.TryGetValue(string.Empty, out var emptyLanguageCount) && emptyLanguageCount > 0)
+            languageOptions.Add(new DownloadFilterOption<string>(string.Empty, emptyLanguageCount));
+
+        // 字幕组沿用择优规则优先级 + 组名排序，无字幕组哨兵始终排在末尾。
+        var groupOptions = groupCounts
+                          .Where(pair => pair.Key.Length > 0 && pair.Value > 0)
+                          .Select(pair => new DownloadFilterOption<string>(groupDisplay[pair.Key], pair.Value))
+                          .OrderBy(option => FindGroupRank(option.Value, selectionRules))
+                          .ThenBy(option => option.Value, StringComparer.OrdinalIgnoreCase)
+                          .ToList();
+        if (groupCounts.TryGetValue(string.Empty, out var emptyGroupCount) && emptyGroupCount > 0)
+            groupOptions.Add(new DownloadFilterOption<string>(string.Empty, emptyGroupCount));
+
+        return new DownloadTaskFilterFacets(statusOptions, sourceOptions, languageOptions,
+                                            groupOptions, unfilteredTotalCount);
     }
 
     private async Task<IReadOnlyList<DownloadTaskView>> LoadSummariesByIdsAsync(
@@ -178,10 +339,6 @@ public sealed class DownloadTaskQueries(
         return orderedRows.Select(row => ToView(row, relatedNames, downloaderReady)).ToList();
     }
 
-    private static IQueryable<DownloadTask>
-        ApplyFilters(IQueryable<DownloadTask> query, DownloadTaskListFilter filter) =>
-        ApplyLanguages(ApplyStatusGroups(ApplySearch(query, filter.SearchText), filter.StatusGroups), filter.Languages);
-
     /// <summary>
     ///     搜索：条目名（中文名缺失或空白时回退原名，与列表显示标题同一口径）、种子原始名、命名快照
     ///     与字幕组（要素 JSON 的 "group" 值），四者 OR；LIKE 通配符已转义为字面匹配，
@@ -207,90 +364,6 @@ public sealed class DownloadTaskQueries(
                                EF.Functions.Like(task.NamingIngredients, groupPattern, LikeEscape));
     }
 
-    /// <summary>
-    ///     状态分组过滤：与 DownloadStatusFilter.GroupOf 同一口径的 SQL 形状（等价性测试锁定两边一致）。
-    ///     集合就是要显示的分组：空集合（页面全不勾选）时所有分支都不启用，谓词恒不成立；
-    ///     全部勾选与不限制状态等价，直接省略状态谓词。
-    ///     显示阶段的细分（隔离/校验意图/准备阶段）都落在「准备与校验中」桶；校验意图存 JSON 无法直接查询，
-    ///     仅「暂停/运行任务被下载器端 recheck 观察为校验中」这一处影响归属，用空意图近似该判断；
-    ///     「校验未确认」同样是 Paused 但归准备与校验桶，按意图 JSON 的 Unconfirmed 片段精确归属；
-    ///     人工暂停优先：保留 IsUserPaused 的未确认任务按暂停桶归属，不落入准备与校验桶。
-    /// </summary>
-    private static IQueryable<DownloadTask> ApplyStatusGroups(
-        IQueryable<DownloadTask> query, IReadOnlySet<DownloadStatusFilterGroup> groups)
-    {
-        if (DownloadStatusFilter.Choices.All(groups.Contains)) return query;
-
-        (DownloadStatusFilterGroup Group, DownloadTaskStatus Status)[] directStatusGroups =
-        [
-            (DownloadStatusFilterGroup.WaitingSubmit, DownloadTaskStatus.PendingSubmit),
-            (DownloadStatusFilterGroup.WaitingAddConfirm, DownloadTaskStatus.Submitting),
-            (DownloadStatusFilterGroup.Completed, DownloadTaskStatus.Completed),
-            (DownloadStatusFilterGroup.Failed, DownloadTaskStatus.Failed),
-            (DownloadStatusFilterGroup.Lost, DownloadTaskStatus.Lost),
-            (DownloadStatusFilterGroup.Replaced, DownloadTaskStatus.Replaced)
-        ];
-        var selectedStatuses = directStatusGroups.Where(pair => groups.Contains(pair.Group))
-                                                 .Select(pair => pair.Status).ToArray();
-        var wantDownloading       = groups.Contains(DownloadStatusFilterGroup.Downloading);
-        var wantPreparingChecking = groups.Contains(DownloadStatusFilterGroup.PreparingChecking);
-        var wantPaused            = groups.Contains(DownloadStatusFilterGroup.Paused);
-        var wantLost              = groups.Contains(DownloadStatusFilterGroup.Lost);
-
-        return from task in query
-               let isChecking = task.LastObservedCategory == QbittorrentTorrentCategory.Checking
-               let isPreparingDownload = task.IsSystemPaused || isChecking
-               let hasUnconfirmedVerification = task.VerificationIntent != null &&
-                                                EF.Functions.Like(task.VerificationIntent, UnconfirmedIntentPattern)
-               let isPausedForPreparation = (isChecking         && string.IsNullOrEmpty(task.VerificationIntent)) ||
-                                            (!task.IsUserPaused && hasUnconfirmedVerification)
-               where selectedStatuses.Contains(task.Status) ||
-                     (task.Status == DownloadTaskStatus.Downloading &&
-                      (isPreparingDownload ? wantPreparingChecking : wantDownloading)) ||
-                     (task.Status == DownloadTaskStatus.Paused &&
-                      (isPausedForPreparation ? wantPreparingChecking : wantPaused)) ||
-                     // 确认缺种的已完成任务同时归入「已完成」和「丢失」。
-                     (wantLost && task.Status == DownloadTaskStatus.Completed && task.TorrentMissingAtUtc != null)
-               select task;
-    }
-
-    /// <summary>语言筛选：字幕语言存于要素 JSON 的 "language" 值，多选 OR；空字符串哨兵匹配键缺失或为空的无语言任务。</summary>
-    private static IQueryable<DownloadTask> ApplyLanguages(
-        IQueryable<DownloadTask> query, IReadOnlySet<string> languages)
-    {
-        if (languages.Count == 0) return query;
-
-        var valuePatterns = languages.Where(language => language.Length > 0)
-                                     .Select(LanguageEqualsPattern)
-                                     .ToList();
-        var includeNoLanguage = languages.Contains(string.Empty);
-        if (valuePatterns.Count == 0 && !includeNoLanguage) return query;
-
-        return query.Where(LanguagePredicate(valuePatterns, includeNoLanguage));
-    }
-
-    /// <summary>语言多选的 OR 链模式数量可变，写不成固定 lambda，手工组合表达式树；Like 统一带转义符。</summary>
-    private static Expression<Func<DownloadTask, bool>> LanguagePredicate(
-        IReadOnlyList<string> valuePatterns, bool includeNoLanguage)
-    {
-        var         task = Expression.Parameter(typeof(DownloadTask), "task");
-        var         ingredients = Expression.Property(task, nameof(DownloadTask.NamingIngredients));
-        Expression? body = null;
-        foreach (var pattern in valuePatterns) body = OrElse(body, Like(ingredients, pattern));
-        if (includeNoLanguage) body = OrElse(body, Expression.Not(Like(ingredients, LanguageKeyPrefixPattern)));
-        return Expression.Lambda<Func<DownloadTask, bool>>(body ?? Expression.Constant(false), task);
-
-        static Expression OrElse(Expression? left, Expression right) =>
-            left is null ? right : Expression.OrElse(left, right);
-    }
-
-    private static Expression Like(Expression matchExpression, string pattern) =>
-        Expression.Call(LikeMethod,
-                        Expression.Property(null, typeof(EF).GetProperty(nameof(EF.Functions))!),
-                        matchExpression,
-                        Expression.Constant(pattern),
-                        Expression.Constant(LikeEscape));
-
     /// <summary>包含匹配的 LIKE 模式：先转义用户输入，通配符按字面处理。</summary>
     private static string ContainsPattern(string keyword) =>
         $"%{EscapeLikePattern(keyword)}%";
@@ -302,17 +375,13 @@ public sealed class DownloadTaskQueries(
     private static string GroupContainsPattern(string keyword) =>
         $"%\"group\":\"%{EscapeLikePattern(JsonStringLiteral(keyword))}%\",\"source\":%";
 
-    /// <summary>字幕语言精确匹配：命中要素 JSON 中 "language" 键的完整值。</summary>
-    private static string LanguageEqualsPattern(string language) =>
-        $"%\"language\":\"{EscapeLikePattern(JsonStringLiteral(language))}\"%";
-
     private static string EscapeLikePattern(string value) =>
         value.Replace(@"\", @"\\").Replace("%", @"\%").Replace("_", @"\_");
 
     /// <summary>
     ///     按 System.Text.Json 默认编码把值渲染成 JSON 字符串字面量内容：非 ASCII、控制字符与
     ///     HTML 敏感字符转义为 \uXXXX（UTF-16 代理项逐码元转义），与要素 JSON 的存储一致；
-    ///     其余可打印 ASCII 保持原样。语言与字幕组的匹配模式都以此对齐真实存储。
+    ///     其余可打印 ASCII 保持原样。
     /// </summary>
     private static string JsonStringLiteral(string value)
     {
@@ -325,29 +394,6 @@ public sealed class DownloadTaskQueries(
                 builder.Append(character);
 
         return builder.ToString();
-    }
-
-    /// <summary>
-    ///     可选语言覆盖全部历史任务：语言在要素 JSON 内，跨 provider 的 JSON 提取不可移植，
-    ///     取整列轻量投影后内存去重（每任务一个短字符串）；存在无语言任务时追加空字符串哨兵。
-    /// </summary>
-    private static async Task<IReadOnlyList<string>> ListLanguagesAsync(
-        ApplicationDbContext db, CancellationToken cancellationToken)
-    {
-        var ingredients = await db.DownloadTasks.AsNoTracking()
-                                  .Select(task => task.NamingIngredients)
-                                  .ToListAsync(cancellationToken);
-        var parsed = ingredients.Select(json => TorrentNamingIngredients.FromJson(json)?.Language)
-                                .ToList();
-        var languages = parsed.Where(language => !string.IsNullOrWhiteSpace(language))
-                              .Select(language => language!)
-                              .GroupBy(language => language, StringComparer.Ordinal)
-                              .OrderByDescending(group => group.Count())
-                              .ThenBy(group => group.Key, StringComparer.Ordinal)
-                              .Select(group => group.Key)
-                              .ToList();
-        if (parsed.Any(string.IsNullOrWhiteSpace)) languages.Add(string.Empty);
-        return languages;
     }
 
     private static async Task<IReadOnlyDictionary<Guid, string>> RelatedNamesAsync(
@@ -492,7 +538,8 @@ public sealed class DownloadTaskQueries(
         string?              namingSnapshot,
         string?              feedTitle,
         decimal?             episode,
-        string?              namingIngredients,
+        string?              group,
+        string?              language,
         int                  version,
         DateTimeOffset       createdAtUtc,
         SelectionRuleConfig? rules)
@@ -501,16 +548,7 @@ public sealed class DownloadTaskQueries(
                         !string.IsNullOrWhiteSpace(namingSnapshot) ? namingSnapshot :
                         !string.IsNullOrWhiteSpace(feedTitle)      ? feedTitle : string.Empty;
 
-        var ingredients = TorrentNamingIngredients.FromJson(namingIngredients);
-        var rawGroup    = ingredients?.Group;
-        var rawLanguage = ingredients?.Language;
-        var group = string.IsNullOrWhiteSpace(rawGroup) ||
-                    string.Equals(rawGroup, rawLanguage, StringComparison.OrdinalIgnoreCase)
-            ? null
-            : rawGroup;
-        var language = string.IsNullOrWhiteSpace(rawLanguage) ? null : rawLanguage;
-
-        var groupRank    = group is null ? int.MaxValue : FindGroupRank(group, rules);
+        var groupRank    = group    is null ? int.MaxValue : FindGroupRank(group, rules);
         var languageRank = language is null ? int.MaxValue : FindLanguageRank(language, rules);
         return new SortKey(id, animeName, episode, group, groupRank, language, languageRank, version, createdAtUtc);
     }

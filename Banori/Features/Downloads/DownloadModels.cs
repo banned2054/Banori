@@ -1224,14 +1224,27 @@ public static class DownloadStatusFilter
         DownloadStatusFilterGroup.PreparingChecking => "准备与校验中",
         DownloadStatusFilterGroup.Downloading       => "下载中",
         DownloadStatusFilterGroup.Paused            => "已暂停",
-        DownloadStatusFilterGroup.Completed         => "已完成（含归档中）",
+        DownloadStatusFilterGroup.Completed         => "已完成",
         DownloadStatusFilterGroup.Failed            => "失败",
         DownloadStatusFilterGroup.Lost              => "丢失",
         _                                           => "已替换"
     };
 }
 
-/// <summary>下载任务列表查询条件：搜索关键词、状态分组多选与字幕语言多选；条件之间 AND，同组多选内 OR。</summary>
+/// <summary>筛选面板的单个候选项与当前匹配数量。</summary>
+public sealed record DownloadFilterOption<T>(T Value, int Count);
+
+/// <summary>交叉联动计算出的四维筛选面板候选项与计数（各维度均排除自身筛选条件、仅包含数量大于零的项）。</summary>
+public sealed record DownloadTaskFilterFacets(
+    IReadOnlyList<DownloadFilterOption<DownloadStatusFilterGroup>> StatusGroups,
+    IReadOnlyList<DownloadFilterOption<string>>                    SiteSources,
+    IReadOnlyList<DownloadFilterOption<string>>                    Languages,
+    IReadOnlyList<DownloadFilterOption<string>>                    SubtitleGroups,
+    int                                                            UnfilteredTotalCount)
+{
+    public static DownloadTaskFilterFacets Empty { get; } = new([], [], [], [], 0);
+}
+
 /// <summary>下载任务列表支持排序的列；来源、状态、进度与完成时间不参与排序。</summary>
 public enum DownloadTaskSortColumn
 {
@@ -1243,6 +1256,10 @@ public enum DownloadTaskSortColumn
     CreatedAt
 }
 
+/// <summary>
+///     下载任务列表查询条件：搜索关键词与四维排除筛选（状态、来源、字幕语言、字幕组）。
+///     各维度均按“全局默认全勾选”建模，集合中只记录被取消勾选的排除项；空集合表示该维度全部勾选。
+/// </summary>
 public sealed record DownloadTaskListFilter
 {
     /// <summary>默认每页行数；查询层钳制到 1..200。</summary>
@@ -1251,15 +1268,18 @@ public sealed record DownloadTaskListFilter
     /// <summary>搜索关键词：匹配条目名、种子原始名、字幕组与命名快照；忽略首尾空白，LIKE 通配符按字面处理。</summary>
     public string SearchText { get; init; } = string.Empty;
 
-    /// <summary>
-    ///     状态分组多选：集合即需要显示的分组，空集合表示一个都不显示；全部选中与不限制状态等价。
-    ///     默认全部勾选，与页面状态筛选的初始值一致。
-    /// </summary>
-    public IReadOnlySet<DownloadStatusFilterGroup> StatusGroups { get; init; } =
-        DownloadStatusFilter.CreateAllGroups();
+    /// <summary>排除的状态分组：空集合表示全部状态都勾选（不限制）；出现在集合中的分组不展示。</summary>
+    public IReadOnlySet<DownloadStatusFilterGroup> ExcludedStatusGroups { get; init; } =
+        new HashSet<DownloadStatusFilterGroup>();
 
-    /// <summary>字幕语言多选（空字符串哨兵 = 无语言任务）；空集合表示全部语言。</summary>
-    public IReadOnlySet<string> Languages { get; init; } = new HashSet<string>();
+    /// <summary>排除的来源站点（空字符串哨兵 = 无来源任务）：空集合表示全部来源都勾选。</summary>
+    public IReadOnlySet<string> ExcludedSiteSources { get; init; } = new HashSet<string>();
+
+    /// <summary>排除的字幕语言（空字符串哨兵 = 无语言任务）：空集合表示全部语言都勾选。</summary>
+    public IReadOnlySet<string> ExcludedLanguages { get; init; } = new HashSet<string>();
+
+    /// <summary>排除的字幕组（空字符串哨兵 = 无字幕组任务）：空集合表示全部字幕组都勾选。</summary>
+    public IReadOnlySet<string> ExcludedSubtitleGroups { get; init; } = new HashSet<string>();
 
     /// <summary>主排序列；默认为动画名。</summary>
     public DownloadTaskSortColumn SortColumn { get; init; } = DownloadTaskSortColumn.AnimeName;
@@ -1273,18 +1293,18 @@ public sealed record DownloadTaskListFilter
     public int PageSize { get; init; } = DefaultPageSize;
 }
 
-/// <summary>无页码虚拟列表的有序任务索引快照：完整有序任务 ID 列表与全部历史任务的可选语言。</summary>
+/// <summary>无页码虚拟列表的有序任务索引快照：完整有序任务 ID 列表与四维联动筛选候选项。</summary>
 public sealed record DownloadTaskIndexSnapshot(
-    IReadOnlyList<Guid>   TaskIds,
-    IReadOnlyList<string> Languages);
+    IReadOnlyList<Guid>      TaskIds,
+    DownloadTaskFilterFacets Facets);
 
-/// <summary>下载任务列表分页结果：当前页行、筛选后的完整总数与可选语言项（空字符串哨兵 = 存在无语言任务）。</summary>
+/// <summary>下载任务列表分页结果：当前页行、筛选后的完整总数与四维联动筛选候选项。</summary>
 public sealed record DownloadTaskListPage(
     IReadOnlyList<DownloadTaskView> Items,
     int                             Page,
     int                             PageSize,
     int                             TotalCount,
-    IReadOnlyList<string>           Languages)
+    DownloadTaskFilterFacets        Facets)
 {
     public int TotalPages => Math.Max(1, (int)Math.Ceiling(TotalCount / (double)PageSize));
 }

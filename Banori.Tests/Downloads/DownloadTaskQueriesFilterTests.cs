@@ -1,9 +1,12 @@
+using Banori.Core.Rules.Selection;
 using Banori.Core.Torrents;
 using Banori.Data;
 using Banori.Features.Downloads;
+using Banori.Features.Settings;
 using Banori.Integrations.Qbittorrent;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Banori.Tests.Downloads;
 
@@ -21,7 +24,7 @@ public sealed class DownloadTaskQueriesFilterTests
     }
 
     [Fact]
-    public async Task StatusGroups_EmptySelectionShowsNothing_AndAllGroupsMatchUnfiltered()
+    public async Task StatusGroups_ExcludingAllShowsNothing_AndEmptyExclusionMatchesUnfiltered()
     {
         using var harness = await DownloadServiceTests.CreateHarnessForPageTestsAsync();
         await DownloadTaskListTestSeed.SeedAsync(harness,
@@ -33,24 +36,32 @@ public sealed class DownloadTaskQueriesFilterTests
         ]);
 
         var unfiltered = await QueryAsync(harness, new DownloadTaskListFilter());
-        var allSelected = await QueryAsync(harness, new DownloadTaskListFilter
+        var noneExcluded = await QueryAsync(harness, new DownloadTaskListFilter
         {
-            StatusGroups = Groups(DownloadStatusFilter.Choices.ToArray())
+            ExcludedStatusGroups = new HashSet<DownloadStatusFilterGroup>()
         });
-        var none = await QueryAsync(harness, new DownloadTaskListFilter
+        var allExcluded = await QueryAsync(harness, new DownloadTaskListFilter
         {
-            StatusGroups = new HashSet<DownloadStatusFilterGroup>()
+            ExcludedStatusGroups = DownloadStatusFilter.CreateAllGroups()
         });
 
         Assert.Multiple(
                         () => Assert.Equal(3, unfiltered.TotalCount),
-                        // 默认筛选条件是全部勾选，与不限制状态等价。
                         () => Assert.Equal(unfiltered.Items.Select(item => item.NamingSnapshot),
-                                           allSelected.Items.Select(item => item.NamingSnapshot)),
-                        // 空集合是“一个都不显示”，不是“不筛选”；语言选项仍覆盖全部历史任务。
-                        () => Assert.Equal(0, none.TotalCount),
-                        () => Assert.Empty(none.Items),
-                        () => Assert.Equal(unfiltered.Languages, none.Languages));
+                                           noneExcluded.Items.Select(item => item.NamingSnapshot)),
+                        // 仅列出实际存在的状态及数量。
+                        () => Assert.Equal(
+                        [
+                            new DownloadFilterOption<DownloadStatusFilterGroup>(DownloadStatusFilterGroup.Downloading, 1),
+                            new DownloadFilterOption<DownloadStatusFilterGroup>(DownloadStatusFilterGroup.Completed, 1),
+                            new DownloadFilterOption<DownloadStatusFilterGroup>(DownloadStatusFilterGroup.Failed, 1)
+                        ], unfiltered.Facets.StatusGroups),
+                        // 全部排除时列表为空，但状态面板排除自身条件后仍保留现有状态供勾回。
+                        () => Assert.Equal(0, allExcluded.TotalCount),
+                        () => Assert.Empty(allExcluded.Items),
+                        () => Assert.Equal(unfiltered.Facets.StatusGroups, allExcluded.Facets.StatusGroups),
+                        // 联动下：其他维度应用了状态筛选，因此语言面板为空。
+                        () => Assert.Empty(allExcluded.Facets.Languages));
     }
 
     [Fact]
@@ -348,7 +359,7 @@ public sealed class DownloadTaskQueriesFilterTests
                               .Select(view => view.NamingSnapshot)
                               .OrderBy(name => name, StringComparer.Ordinal)
                               .ToList();
-            var result = await QueryAsync(harness, new DownloadTaskListFilter { StatusGroups = Groups(group) });
+            var result = await QueryAsync(harness, new DownloadTaskListFilter { ExcludedStatusGroups = ExcludeExcept(group) });
             covered += expected.Count;
             Assert.Multiple(
                             () => Assert.Equal(expected, result.Items.Select(task => task.NamingSnapshot)
@@ -362,11 +373,11 @@ public sealed class DownloadTaskQueriesFilterTests
         // 同一 Unconfirmed 意图按是否保留人工暂停分属两个桶：不能因 JSON 条件同时被排除或重复计入。
         var pausedNames = (await QueryAsync(harness, new DownloadTaskListFilter
         {
-            StatusGroups = Groups(DownloadStatusFilterGroup.Paused)
+            ExcludedStatusGroups = ExcludeExcept(DownloadStatusFilterGroup.Paused)
         })).Items.Select(task => task.NamingSnapshot).ToList();
         var preparingNames = (await QueryAsync(harness, new DownloadTaskListFilter
         {
-            StatusGroups = Groups(DownloadStatusFilterGroup.PreparingChecking)
+            ExcludedStatusGroups = ExcludeExcept(DownloadStatusFilterGroup.PreparingChecking)
         })).Items.Select(task => task.NamingSnapshot).ToList();
         Assert.Contains("S13UM", pausedNames);
         Assert.DoesNotContain("S13UM", preparingNames);
@@ -385,15 +396,19 @@ public sealed class DownloadTaskQueriesFilterTests
 
         var lost = await QueryAsync(harness, new DownloadTaskListFilter
         {
-            StatusGroups = Groups(DownloadStatusFilterGroup.Lost)
+            ExcludedStatusGroups = ExcludeExcept(DownloadStatusFilterGroup.Lost)
         });
         var done = await QueryAsync(harness, new DownloadTaskListFilter
         {
-            StatusGroups = Groups(DownloadStatusFilterGroup.Completed)
+            ExcludedStatusGroups = ExcludeExcept(DownloadStatusFilterGroup.Completed)
         });
         var both = await QueryAsync(harness, new DownloadTaskListFilter
         {
-            StatusGroups = Groups(DownloadStatusFilterGroup.Lost, DownloadStatusFilterGroup.Completed)
+            ExcludedStatusGroups = ExcludeExcept(DownloadStatusFilterGroup.Lost, DownloadStatusFilterGroup.Completed)
+        });
+        var neither = await QueryAsync(harness, new DownloadTaskListFilter
+        {
+            ExcludedStatusGroups = Groups(DownloadStatusFilterGroup.Lost, DownloadStatusFilterGroup.Completed)
         });
 
         Assert.Multiple(() => Assert.Equal(["缺种任务"], lost.Items.Select(item => item.NamingSnapshot).ToList()),
@@ -404,7 +419,15 @@ public sealed class DownloadTaskQueriesFilterTests
                         // 两个分组同时勾选：各命中一次，但结果集不重复。
                         () => Assert.Equal(2, both.TotalCount),
                         () => Assert.Equal(2, both.Items.Count),
-                        () => Assert.Equal(2, both.Items.Select(item => item.Id).Distinct().Count()));
+                        () => Assert.Equal(2, both.Items.Select(item => item.Id).Distinct().Count()),
+                        // 两个分组都排除时缺种任务才会隐藏。
+                        () => Assert.Equal(0, neither.TotalCount),
+                        // 缺种任务同时计入「已完成」与「丢失」的面板计数。
+                        () => Assert.Equal(
+                        [
+                            new DownloadFilterOption<DownloadStatusFilterGroup>(DownloadStatusFilterGroup.Completed, 2),
+                            new DownloadFilterOption<DownloadStatusFilterGroup>(DownloadStatusFilterGroup.Lost, 1)
+                        ], both.Facets.StatusGroups));
         var view = Assert.Single(lost.Items);
         Assert.Multiple(() => Assert.True(view.IsTorrentMissing),
                         () => Assert.Equal(DownloadTaskStatus.Completed, view.Status));
@@ -426,29 +449,30 @@ public sealed class DownloadTaskQueriesFilterTests
         ]);
 
         var simplified = await QueryAsync(harness,
-                                          new DownloadTaskListFilter { Languages = Groups("简") });
+                                          new DownloadTaskListFilter { ExcludedLanguages = Groups("繁", "") });
         Assert.Equal(2, simplified.TotalCount);
 
         var simplifiedOrNone = await QueryAsync(harness,
-                                                new DownloadTaskListFilter { Languages = Groups("简", "") });
+                                                new DownloadTaskListFilter { ExcludedLanguages = Groups("繁") });
         Assert.Equal(3, simplifiedOrNone.TotalCount);
 
-        var none = await QueryAsync(harness, new DownloadTaskListFilter { Languages = Groups("") });
+        var none = await QueryAsync(harness, new DownloadTaskListFilter { ExcludedLanguages = Groups("简", "繁") });
         Assert.Equal(["无语言任务"], none.Items.Select(task => task.NamingSnapshot).ToList());
 
         var combined = await QueryAsync(harness, new DownloadTaskListFilter
         {
-            Languages    = Groups("简"),
-            StatusGroups = Groups(DownloadStatusFilterGroup.Failed)
+            ExcludedLanguages    = Groups("繁", ""),
+            ExcludedStatusGroups = ExcludeExcept(DownloadStatusFilterGroup.Failed)
         });
         Assert.Equal(["简体已失败"], combined.Items.Select(task => task.NamingSnapshot).ToList());
 
         var traditionalOrNone = await QueryAsync(harness,
-                                                 new DownloadTaskListFilter { Languages = Groups("繁", "") });
+                                                 new DownloadTaskListFilter { ExcludedLanguages = Groups("简") });
         Assert.Equal(2, traditionalOrNone.TotalCount);
 
-        var missing = await QueryAsync(harness, new DownloadTaskListFilter { Languages = Groups("日") });
-        Assert.Multiple(() => Assert.Equal(0, missing.TotalCount), () => Assert.Empty(missing.Items));
+        var allExcluded = await QueryAsync(harness,
+                                           new DownloadTaskListFilter { ExcludedLanguages = Groups("简", "繁", "") });
+        Assert.Multiple(() => Assert.Equal(0, allExcluded.TotalCount), () => Assert.Empty(allExcluded.Items));
     }
 
     [Fact]
@@ -469,12 +493,124 @@ public sealed class DownloadTaskQueriesFilterTests
         var page = await QueryAsync(harness);
         Assert.Multiple(() => Assert.Equal(600, page.TotalCount),
                         // 语言选项取自全部历史任务而非最新 500 条；哨兵排在真实语言之后。
-                        () => Assert.Equal(["简", ""], page.Languages));
+                        () => Assert.Equal(
+                        [
+                            new DownloadFilterOption<string>("简", 50),
+                            new DownloadFilterOption<string>("", 550)
+                        ], page.Facets.Languages));
+    }
+
+    [Fact]
+    public async Task FourDimensionalFacets_CrossFilterCountsAndOrderByPriority()
+    {
+        using var harness = await DownloadServiceTests.CreateHarnessForPageTestsAsync();
+        var selectionSettings = new ManageSelectionRuleSettings(
+            harness.Provider.GetRequiredService<IApplicationSettingStore>(),
+            NullLogger<ManageSelectionRuleSettings>.Instance);
+        await selectionSettings.SaveAsync(SelectionRuleConfig.CreateDefault() with
+        {
+            Mode       = SelectionMode.Independent,
+            GroupOrder = ["喵萌奶茶屋", "LoliHouse"]
+        });
+
+        await DownloadTaskListTestSeed.SeedAsync(harness,
+        [
+            DownloadTaskListTestSeed.NewTask("芙莉莲 - 01", DownloadTaskListTestSeed.At(0),
+                                             DownloadTaskStatus.Completed,
+                                             ingredients : DownloadTaskListTestSeed.Ingredients("LoliHouse", "简"),
+                                             siteSource : "mikan"),
+            DownloadTaskListTestSeed.NewTask("芙莉莲 - 02", DownloadTaskListTestSeed.At(1),
+                                             DownloadTaskStatus.Downloading,
+                                             ingredients : DownloadTaskListTestSeed.Ingredients("喵萌奶茶屋", "简"),
+                                             siteSource : "byrbt"),
+            DownloadTaskListTestSeed.NewTask("芙莉莲 - 03", DownloadTaskListTestSeed.At(2),
+                                             DownloadTaskStatus.Replaced,
+                                             ingredients : DownloadTaskListTestSeed.Ingredients("ANi", "繁"),
+                                             siteSource : "mikan"),
+            // Group 与 Language 相同按无字幕组归一化；无来源归入无来源哨兵。
+            DownloadTaskListTestSeed.NewTask("其他番 - 01", DownloadTaskListTestSeed.At(3),
+                                             DownloadTaskStatus.Completed,
+                                             ingredients : DownloadTaskListTestSeed.Ingredients("简", "简"),
+                                             siteSource : null)
+        ]);
+
+        var queries = new DownloadTaskQueries(
+            harness.Provider.GetRequiredService<IDbContextFactory<ApplicationDbContext>>(),
+            selectionRuleSettings : selectionSettings);
+
+        var all = await queries.ListIdsAsync(new DownloadTaskListFilter());
+        Assert.Multiple(
+                        // 字幕组按择优优先级（喵萌奶茶屋 → LoliHouse）再按组名（ANi），无字幕组最后。
+                        () => Assert.Equal(
+                        [
+                            new DownloadFilterOption<string>("喵萌奶茶屋", 1),
+                            new DownloadFilterOption<string>("LoliHouse", 1),
+                            new DownloadFilterOption<string>("ANi", 1),
+                            new DownloadFilterOption<string>("", 1)
+                        ], all.Facets.SubtitleGroups),
+                        // 来源按 TorrentSiteSource.AllLabels 规范顺序，无来源最后。
+                        () => Assert.Equal(
+                        [
+                            new DownloadFilterOption<string>("byrbt", 1),
+                            new DownloadFilterOption<string>("mikan", 2),
+                            new DownloadFilterOption<string>("", 1)
+                        ], all.Facets.SiteSources),
+                        () => Assert.Equal(4, all.Facets.UnfilteredTotalCount));
+
+        // 交叉联动：搜「芙莉莲」并排除「已替换」后，来源与字幕组只剩符合条件的项，
+        // 但状态面板排除自身条件，仍保留「已替换 (1)」供随时勾回。
+        var narrowed = await queries.ListIdsAsync(new DownloadTaskListFilter
+        {
+            SearchText           = "芙莉莲",
+            ExcludedStatusGroups = Groups(DownloadStatusFilterGroup.Replaced)
+        });
+        Assert.Multiple(() => Assert.Equal(2, narrowed.TaskIds.Count),
+                        () => Assert.Equal(4, narrowed.Facets.UnfilteredTotalCount),
+                        () => Assert.Equal(
+                        [
+                            new DownloadFilterOption<DownloadStatusFilterGroup>(DownloadStatusFilterGroup.Downloading, 1),
+                            new DownloadFilterOption<DownloadStatusFilterGroup>(DownloadStatusFilterGroup.Completed, 1),
+                            new DownloadFilterOption<DownloadStatusFilterGroup>(DownloadStatusFilterGroup.Replaced, 1)
+                        ], narrowed.Facets.StatusGroups),
+                        () => Assert.Equal(
+                        [
+                            new DownloadFilterOption<string>("byrbt", 1),
+                            new DownloadFilterOption<string>("mikan", 1)
+                        ], narrowed.Facets.SiteSources),
+                        () => Assert.Equal(
+                        [
+                            new DownloadFilterOption<string>("喵萌奶茶屋", 1),
+                            new DownloadFilterOption<string>("LoliHouse", 1)
+                        ], narrowed.Facets.SubtitleGroups),
+                        () => Assert.Equal([new DownloadFilterOption<string>("简", 2)], narrowed.Facets.Languages));
+
+        // 排除来源 mikan 后，来源面板本身仍保留 mikan (1)，字幕组收窄到只剩喵萌奶茶屋。
+        var bySource = await queries.ListIdsAsync(new DownloadTaskListFilter
+        {
+            SearchText           = "芙莉莲",
+            ExcludedStatusGroups = Groups(DownloadStatusFilterGroup.Replaced),
+            ExcludedSiteSources  = Groups("mikan")
+        });
+        Assert.Multiple(() => Assert.Single(bySource.TaskIds),
+                        () => Assert.Equal(
+                        [
+                            new DownloadFilterOption<string>("byrbt", 1),
+                            new DownloadFilterOption<string>("mikan", 1)
+                        ], bySource.Facets.SiteSources),
+                        () => Assert.Equal([new DownloadFilterOption<string>("喵萌奶茶屋", 1)],
+                                           bySource.Facets.SubtitleGroups));
     }
 
     private static HashSet<DownloadStatusFilterGroup> Groups(params DownloadStatusFilterGroup[] groups) => [.. groups];
 
-    private static HashSet<string> Groups(params string[] languages) => [.. languages];
+    private static HashSet<DownloadStatusFilterGroup> ExcludeExcept(params DownloadStatusFilterGroup[] included)
+    {
+        var excluded = DownloadStatusFilter.CreateAllGroups();
+        excluded.ExceptWith(included);
+        return excluded;
+    }
+
+    private static HashSet<string> Groups(params string[] values) => [.. values];
 }
 
 /// <summary>查询层与页面测试共用的下载任务落库种子工厂：字段可控、时间递增、Hash 唯一。</summary>
@@ -500,7 +636,8 @@ internal static class DownloadTaskListTestSeed
         DownloadPreparationStage    preparation        = DownloadPreparationStage.None,
         string?                     pendingSavePath    = null,
         DateTimeOffset?             externalStop       = null,
-        int?                        subjectId          = 42) => new()
+        int?                        subjectId          = 42,
+        string?                     siteSource         = null) => new()
     {
         Id                        = Guid.NewGuid(),
         InfoHash                  = $"hash-{Guid.NewGuid():N}",
@@ -516,7 +653,8 @@ internal static class DownloadTaskListTestSeed
         PreparationStage          = preparation,
         PendingSavePath           = pendingSavePath,
         ExternalStopObservedAtUtc = externalStop,
-        SubjectId                 = subjectId
+        SubjectId                 = subjectId,
+        SiteSource                = siteSource
     };
 
     public static async Task SeedAsync(

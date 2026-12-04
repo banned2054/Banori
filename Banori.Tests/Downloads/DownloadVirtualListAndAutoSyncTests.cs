@@ -83,7 +83,12 @@ public sealed class DownloadVirtualListAndAutoSyncTests(ITestOutputHelper output
         Assert.Equal(vm.OrderedTaskIds[^1], vm.Tasks[^1].Id);
 
         // 筛选与排序覆盖完整 10,000 条并重置滚动位置到顶部。
-        await vm.SetStatusFilterAsync([DownloadStatusFilterGroup.Failed]);
+        await vm.SetExcludedStatusGroupsAsync(
+        [
+            DownloadStatusFilterGroup.Completed,
+            DownloadStatusFilterGroup.Downloading,
+            DownloadStatusFilterGroup.Paused
+        ]);
         Assert.Equal(2_500, vm.TotalCount);
         Assert.Equal(0, vm.VisibleStartIndex);
         Assert.Equal(0, vm.ConsumePendingScrollTopPx());
@@ -125,7 +130,7 @@ public sealed class DownloadVirtualListAndAutoSyncTests(ITestOutputHelper output
         Assert.Equal(9m, vm.FileState(selectedId).Drafts[0].Episode);
 
         // 筛选变化导致选中行不在当前列表中时，草稿与独立详情依然保留。
-        await vm.SetStatusFilterAsync([DownloadStatusFilterGroup.Failed]);
+        await vm.ToggleStatusFilterAsync(DownloadStatusFilterGroup.Completed);
         Assert.Equal(0, vm.TotalCount);
         Assert.NotNull(vm.SelectedTask);
         Assert.Equal(9m, vm.FileState(selectedId).Drafts[0].Episode);
@@ -181,8 +186,8 @@ public sealed class DownloadVirtualListAndAutoSyncTests(ITestOutputHelper output
         var vm        = CreateViewModel(harness);
         var staleLoad = vm.LoadAsync();
 
-        // 在首次 LoadAsync 尚未完成前，用户主动切换状态筛选为仅 Failed。
-        await vm.SetStatusFilterAsync([DownloadStatusFilterGroup.Failed]);
+        // 在首次 LoadAsync 尚未完成前，用户主动切换状态筛选为仅保留 Failed（排除 Completed）。
+        await vm.SetExcludedStatusGroupsAsync([DownloadStatusFilterGroup.Completed]);
         firstGate.SetResult();
         await staleLoad.WaitAsync(Timeout);
 

@@ -20,6 +20,61 @@
     margin-bottom: 0.75rem;
 }
 
+.downloads-filter-panel {
+    z-index: 1055;
+    min-width: 11.5rem;
+    max-width: 20rem;
+}
+
+.downloads-filter-panel-wide {
+    min-width: 14.5rem;
+    max-width: 22rem;
+}
+
+.downloads-filter-options {
+    max-height: 18rem;
+    overflow-y: auto;
+}
+
+.downloads-filter-option {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+    padding-left: 0;
+    margin-bottom: 0.2rem;
+}
+
+.downloads-filter-option:last-child {
+    margin-bottom: 0;
+}
+
+.downloads-filter-option .form-check-input {
+    margin-left: 0;
+    margin-top: 0;
+}
+
+.downloads-filter-option-body {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    flex: 1 1 auto;
+    min-width: 0;
+    cursor: pointer;
+}
+
+.downloads-filter-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.downloads-filter-count {
+    flex: none;
+    font-variant-numeric: tabular-nums;
+}
+
 .downloads-message {
     flex: 0 0 auto;
 }

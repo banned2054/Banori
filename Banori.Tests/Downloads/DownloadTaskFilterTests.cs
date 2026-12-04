@@ -13,11 +13,14 @@ public sealed class DownloadTaskFilterTests
     }
 
     [Fact]
-    public void DefaultFilter_SelectsAllGroups_SoOnlyUncheckingCanHideStatuses()
+    public void DefaultFilter_ExcludesNothing_SoAllDimensionsDefaultToChecked()
     {
         var filter = new DownloadTaskListFilter();
-        Assert.True(filter.StatusGroups.SetEquals(DownloadStatusFilter.Choices));
-        Assert.True(DownloadStatusFilter.CreateAllGroups().SetEquals(DownloadStatusFilter.Choices));
+        Assert.Multiple(() => Assert.Empty(filter.ExcludedStatusGroups),
+                        () => Assert.Empty(filter.ExcludedSiteSources),
+                        () => Assert.Empty(filter.ExcludedLanguages),
+                        () => Assert.Empty(filter.ExcludedSubtitleGroups),
+                        () => Assert.True(DownloadStatusFilter.CreateAllGroups().SetEquals(DownloadStatusFilter.Choices)));
     }
 
     [Theory]

@@ -16,15 +16,15 @@ public sealed class DownloadTasksPageViewModel(
     public const int RowHeightPx          = 38;
     public const int DefaultViewportCount = 30;
 
-    private readonly Dictionary<Guid, DownloadTaskFilesState> _fileStates     = [];
-    private readonly Dictionary<Guid, Task>                   _inFlightSyncs  = [];
-    private readonly HashSet<string>                          _languageFilter = [];
-    private readonly HashSet<Guid>                            _selectedIds    = [];
-    private readonly Dictionary<Guid, DownloadTaskView>       _summaryCache   = [];
-    private readonly TimeProvider                             _timeProvider   = timeProvider ?? TimeProvider.System;
-
-    // 状态筛选默认全部勾选：全不勾选表示一个状态都不显示，不再用空集合表达“不筛选”。
-    private readonly HashSet<DownloadStatusFilterGroup> _statusFilter = DownloadStatusFilter.CreateAllGroups();
+    private readonly Dictionary<Guid, DownloadTaskFilesState> _fileStates            = [];
+    private readonly Dictionary<Guid, Task>                   _inFlightSyncs         = [];
+    private readonly HashSet<DownloadStatusFilterGroup>       _excludedStatusGroups  = [];
+    private readonly HashSet<string>                          _excludedSiteSources   = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string>                          _excludedLanguages     = new(StringComparer.Ordinal);
+    private readonly HashSet<string>                          _excludedSubtitleGroups = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<Guid>                            _selectedIds           = [];
+    private readonly Dictionary<Guid, DownloadTaskView>       _summaryCache          = [];
+    private readonly TimeProvider                             _timeProvider          = timeProvider ?? TimeProvider.System;
 
     private Guid?                    _activeFilePollTaskId;
     private Guid[]                   _bulkConfirmationIds = [];
@@ -109,19 +109,45 @@ public sealed class DownloadTasksPageViewModel(
     /// <summary>展开的文件面板自动同步间隔；生产默认 5 秒，测试可缩短。</summary>
     internal TimeSpan FileAutoRefreshInterval { get; set; } = TimeSpan.FromSeconds(5);
 
-    /// <summary>状态筛选分组多选：默认全部勾选（等于不限制），全不勾选表示一个状态都不显示。</summary>
-    public IReadOnlySet<DownloadStatusFilterGroup> StatusFilter => _statusFilter;
+    /// <summary>状态筛选排除集合：空集合表示全部状态默认勾选，新出现的状态默认显示。</summary>
+    public IReadOnlySet<DownloadStatusFilterGroup> ExcludedStatusGroups => _excludedStatusGroups;
 
-    /// <summary>状态筛选是否正在收窄：全选是默认的“不限制”，不计入生效中的筛选。</summary>
-    public bool StatusFilterActive => _statusFilter.Count != DownloadStatusFilter.Choices.Count;
+    /// <summary>来源筛选排除集合（空字符串哨兵 = 无来源任务）：空集合表示全部来源默认勾选。</summary>
+    public IReadOnlySet<string> ExcludedSiteSources => _excludedSiteSources;
 
-    /// <summary>字幕语言筛选多选（空字符串哨兵 = 无语言任务）；空集合表示全部语言。</summary>
-    public IReadOnlySet<string> LanguageFilter => _languageFilter;
+    /// <summary>字幕语言筛选排除集合（空字符串哨兵 = 无语言任务）：空集合表示全部语言默认勾选。</summary>
+    public IReadOnlySet<string> ExcludedLanguages => _excludedLanguages;
+
+    /// <summary>字幕组筛选排除集合（空字符串哨兵 = 无字幕组任务）：空集合表示全部字幕组默认勾选。</summary>
+    public IReadOnlySet<string> ExcludedSubtitleGroups => _excludedSubtitleGroups;
+
+    public bool IsStatusChecked(DownloadStatusFilterGroup group) => !_excludedStatusGroups.Contains(group);
+    public bool IsSiteSourceChecked(string source)               => !_excludedSiteSources.Contains(source);
+    public bool IsLanguageChecked(string language)               => !_excludedLanguages.Contains(language);
+    public bool IsSubtitleGroupChecked(string group)             => !_excludedSubtitleGroups.Contains(group);
+
+    public int CheckedStatusCount        => AvailableStatusGroups.Count(option => IsStatusChecked(option.Value));
+    public int CheckedSiteSourceCount    => AvailableSiteSources.Count(option => IsSiteSourceChecked(option.Value));
+    public int CheckedLanguageCount      => AvailableLanguages.Count(option => IsLanguageChecked(option.Value));
+    public int CheckedSubtitleGroupCount => AvailableSubtitleGroups.Count(option => IsSubtitleGroupChecked(option.Value));
+
+    public bool StatusFilterActive        => CheckedStatusCount        < AvailableStatusGroups.Count;
+    public bool SiteSourceFilterActive    => CheckedSiteSourceCount    < AvailableSiteSources.Count;
+    public bool LanguageFilterActive      => CheckedLanguageCount      < AvailableLanguages.Count;
+    public bool SubtitleGroupFilterActive => CheckedSubtitleGroupCount < AvailableSubtitleGroups.Count;
+
+    private bool HasAnyExclusion => _excludedStatusGroups.Count   > 0 ||
+                                    _excludedSiteSources.Count    > 0 ||
+                                    _excludedLanguages.Count      > 0 ||
+                                    _excludedSubtitleGroups.Count > 0;
 
     /// <summary>是否有生效中的筛选，用于展示清除入口与空态文案。</summary>
     public bool HasActiveFilters => _searchText.Trim().Length > 0 ||
                                     StatusFilterActive            ||
-                                    _languageFilter.Count > 0;
+                                    SiteSourceFilterActive        ||
+                                    LanguageFilterActive          ||
+                                    SubtitleGroupFilterActive     ||
+                                    (HasAnyExclusion && TotalCount < UnfilteredTotalCount);
 
     /// <summary>当前主排序列；默认为动画名。</summary>
     public DownloadTaskSortColumn SortColumn { get; private set; } = DownloadTaskSortColumn.AnimeName;
@@ -147,8 +173,20 @@ public sealed class DownloadTasksPageViewModel(
 
     public int TotalCount => OrderedTaskIds.Count;
 
-    /// <summary>可选字幕语言（覆盖全部历史任务，空字符串哨兵 = 存在无语言任务），按出现次数降序。</summary>
-    public IReadOnlyList<string> AvailableLanguages { get; private set; } = [];
+    /// <summary>数据库中的总任务数（未套用搜索与任何筛选）。</summary>
+    public int UnfilteredTotalCount { get; private set; }
+
+    /// <summary>当前联动条件下存在的状态分组与对应数量（按业务顺序排列）。</summary>
+    public IReadOnlyList<DownloadFilterOption<DownloadStatusFilterGroup>> AvailableStatusGroups { get; private set; } = [];
+
+    /// <summary>当前联动条件下存在的来源站点与对应数量（空字符串哨兵 = 无来源任务）。</summary>
+    public IReadOnlyList<DownloadFilterOption<string>> AvailableSiteSources { get; private set; } = [];
+
+    /// <summary>当前联动条件下存在的字幕语言与对应数量（空字符串哨兵 = 无语言任务）。</summary>
+    public IReadOnlyList<DownloadFilterOption<string>> AvailableLanguages { get; private set; } = [];
+
+    /// <summary>当前联动条件下存在的字幕组与对应数量（按择优规则优先级排列，空字符串哨兵 = 无字幕组任务）。</summary>
+    public IReadOnlyList<DownloadFilterOption<string>> AvailableSubtitleGroups { get; private set; } = [];
 
     public bool    Loaded    { get; private set; }
     public bool    Busy      { get; private set; }
@@ -454,8 +492,12 @@ public sealed class DownloadTasksPageViewModel(
             : [];
         if (requestId != _loadRequestId) return;
 
-        OrderedTaskIds         = index.TaskIds;
-        AvailableLanguages     = index.Languages;
+        OrderedTaskIds          = index.TaskIds;
+        AvailableStatusGroups   = index.Facets.StatusGroups;
+        AvailableSiteSources    = index.Facets.SiteSources;
+        AvailableLanguages      = index.Facets.Languages;
+        AvailableSubtitleGroups = index.Facets.SubtitleGroups;
+        UnfilteredTotalCount    = index.Facets.UnfilteredTotalCount;
         _snapshotVersion++;
         _summaryCache.Clear();
         foreach (var rawItem in summaries)
@@ -633,11 +675,13 @@ public sealed class DownloadTasksPageViewModel(
 
     private DownloadTaskListFilter BuildFilter() => new()
     {
-        SearchText     = _searchText,
-        StatusGroups   = _statusFilter,
-        Languages      = _languageFilter,
-        SortColumn     = SortColumn,
-        SortDescending = SortDescending
+        SearchText             = _searchText,
+        ExcludedStatusGroups   = _excludedStatusGroups,
+        ExcludedSiteSources    = _excludedSiteSources,
+        ExcludedLanguages      = _excludedLanguages,
+        ExcludedSubtitleGroups = _excludedSubtitleGroups,
+        SortColumn             = SortColumn,
+        SortDescending         = SortDescending
     };
 
     /// <summary>
@@ -656,16 +700,16 @@ public sealed class DownloadTasksPageViewModel(
 
     private Task LoadPreferencesAsync() => Task.WhenAll(LoadStatusFilterAsync(), LoadSortAsync());
 
-    /// <summary>读取已保存筛选并恢复勾选；读取本身不随某次页面加载取消，结果供所有等待者共用。</summary>
+    /// <summary>读取已保存排除状态并恢复勾选；读取本身不随某次页面加载取消，结果供所有等待者共用。</summary>
     private async Task LoadStatusFilterAsync()
     {
         try
         {
-            var stored = await filterStore.GetStatusGroupsAsync();
+            var stored = await filterStore.GetExcludedStatusGroupsAsync();
             // 用户在读取期间改过勾选时以用户选择为准，读取结果作废但不影响其他加载等待这一轮读取。
             if (_statusFilterTouched) return;
-            _statusFilter.Clear();
-            _statusFilter.UnionWith(stored);
+            _excludedStatusGroups.Clear();
+            _excludedStatusGroups.UnionWith(stored);
         }
         catch (Exception exception)
         {
@@ -711,36 +755,42 @@ public sealed class DownloadTasksPageViewModel(
         }
     }
 
-    /// <summary>整体替换状态筛选勾选：与当前勾选一致时不重复查询。</summary>
-    public async Task SetStatusFilterAsync(IEnumerable<DownloadStatusFilterGroup> groups)
+    /// <summary>整体替换状态排除集合：与当前排除集合一致时不重复查询。</summary>
+    public async Task SetExcludedStatusGroupsAsync(IEnumerable<DownloadStatusFilterGroup> excludedGroups)
     {
-        var target = groups.ToHashSet();
-        if (target.SetEquals(_statusFilter)) return;
+        var target = excludedGroups.ToHashSet();
+        if (target.SetEquals(_excludedStatusGroups)) return;
         _statusFilterTouched = true;
-        _statusFilter.Clear();
-        _statusFilter.UnionWith(target);
+        _excludedStatusGroups.Clear();
+        _excludedStatusGroups.UnionWith(target);
         await SaveStatusFilterAsync();
         await ReloadFromTopAsync();
     }
 
     public Task ToggleStatusFilterAsync(DownloadStatusFilterGroup group)
     {
-        var target = new HashSet<DownloadStatusFilterGroup>(_statusFilter);
+        var target = new HashSet<DownloadStatusFilterGroup>(_excludedStatusGroups);
         if (!target.Remove(group)) target.Add(group);
-        return SetStatusFilterAsync(target);
+        return SetExcludedStatusGroupsAsync(target);
     }
 
-    /// <summary>状态筛选全选：等于不限制状态，也是从全不勾选恢复的入口。</summary>
-    public Task SelectAllStatusesAsync() => SetStatusFilterAsync(DownloadStatusFilter.Choices);
+    /// <summary>状态筛选全选：清空排除集合，全部状态恢复默认勾选。</summary>
+    public Task SelectAllStatusesAsync() => SetExcludedStatusGroupsAsync([]);
 
-    /// <summary>状态筛选全不选：明确的“一个都不显示”，列表随即为空。</summary>
-    public Task DeselectAllStatusesAsync() => SetStatusFilterAsync([]);
+    /// <summary>状态筛选全不选：把当前面板中存在的状态全部加入排除集合。</summary>
+    public Task DeselectAllStatusesAsync()
+    {
+        if (AvailableStatusGroups.Count == 0) return Task.CompletedTask;
+        var target = new HashSet<DownloadStatusFilterGroup>(_excludedStatusGroups);
+        foreach (var option in AvailableStatusGroups) target.Add(option.Value);
+        return SetExcludedStatusGroupsAsync(target);
+    }
 
-    /// <summary>保存勾选供刷新后恢复；按调用顺序串行写入，保存失败只记录日志，当前页面仍按已勾选过滤。</summary>
+    /// <summary>保存排除集合供刷新后恢复；按调用顺序串行写入，保存失败只记录日志，当前页面仍按已勾选过滤。</summary>
     private async Task SaveStatusFilterAsync()
     {
-        // 先快照当前勾选：串行化的是写入次数与顺序，后一次保存必须仍是调用时的选择。
-        var groups = _statusFilter.ToHashSet();
+        // 先快照当前排除集合：串行化的是写入次数与顺序，后一次保存必须仍是调用时的选择。
+        var groups = _excludedStatusGroups.ToHashSet();
         var save   = SaveStatusFilterCoreAsync(_statusFilterSave, groups);
         _statusFilterSave = save;
         await save;
@@ -752,7 +802,7 @@ public sealed class DownloadTasksPageViewModel(
         await previousSave;
         try
         {
-            await filterStore.SaveStatusGroupsAsync(groups);
+            await filterStore.SaveExcludedStatusGroupsAsync(groups);
         }
         catch (Exception exception)
         {
@@ -760,22 +810,83 @@ public sealed class DownloadTasksPageViewModel(
         }
     }
 
-    public async Task ToggleLanguageFilterAsync(string language)
+    public async Task ToggleSiteSourceFilterAsync(string source)
     {
-        if (!_languageFilter.Remove(language)) _languageFilter.Add(language);
+        if (!_excludedSiteSources.Remove(source)) _excludedSiteSources.Add(source);
         await ReloadFromTopAsync();
     }
 
-    /// <summary>清空搜索与全部多选筛选，状态回到全选（不限制），回到顶部全量展示。</summary>
+    public async Task SelectAllSiteSourcesAsync()
+    {
+        if (_excludedSiteSources.Count == 0) return;
+        _excludedSiteSources.Clear();
+        await ReloadFromTopAsync();
+    }
+
+    public async Task DeselectAllSiteSourcesAsync()
+    {
+        if (AvailableSiteSources.Count == 0) return;
+        var before = _excludedSiteSources.Count;
+        foreach (var option in AvailableSiteSources) _excludedSiteSources.Add(option.Value);
+        if (_excludedSiteSources.Count == before) return;
+        await ReloadFromTopAsync();
+    }
+
+    public async Task ToggleLanguageFilterAsync(string language)
+    {
+        if (!_excludedLanguages.Remove(language)) _excludedLanguages.Add(language);
+        await ReloadFromTopAsync();
+    }
+
+    public async Task SelectAllLanguagesAsync()
+    {
+        if (_excludedLanguages.Count == 0) return;
+        _excludedLanguages.Clear();
+        await ReloadFromTopAsync();
+    }
+
+    public async Task DeselectAllLanguagesAsync()
+    {
+        if (AvailableLanguages.Count == 0) return;
+        var before = _excludedLanguages.Count;
+        foreach (var option in AvailableLanguages) _excludedLanguages.Add(option.Value);
+        if (_excludedLanguages.Count == before) return;
+        await ReloadFromTopAsync();
+    }
+
+    public async Task ToggleSubtitleGroupFilterAsync(string group)
+    {
+        if (!_excludedSubtitleGroups.Remove(group)) _excludedSubtitleGroups.Add(group);
+        await ReloadFromTopAsync();
+    }
+
+    public async Task SelectAllSubtitleGroupsAsync()
+    {
+        if (_excludedSubtitleGroups.Count == 0) return;
+        _excludedSubtitleGroups.Clear();
+        await ReloadFromTopAsync();
+    }
+
+    public async Task DeselectAllSubtitleGroupsAsync()
+    {
+        if (AvailableSubtitleGroups.Count == 0) return;
+        var before = _excludedSubtitleGroups.Count;
+        foreach (var option in AvailableSubtitleGroups) _excludedSubtitleGroups.Add(option.Value);
+        if (_excludedSubtitleGroups.Count == before) return;
+        await ReloadFromTopAsync();
+    }
+
+    /// <summary>清空搜索与四维排除筛选，全部维度恢复默认全选，回到顶部全量展示。</summary>
     public async Task ClearFiltersAsync()
     {
-        var resetStatus = StatusFilterActive;
+        var resetStatus = _excludedStatusGroups.Count > 0;
         _searchText          = string.Empty;
         _statusFilterTouched = true;
-        _statusFilter.Clear();
-        _statusFilter.UnionWith(DownloadStatusFilter.Choices);
-        _languageFilter.Clear();
-        // 状态筛选同样持久化：清除后写回全选，刷新不会恢复成旧的收窄选择。
+        _excludedStatusGroups.Clear();
+        _excludedSiteSources.Clear();
+        _excludedLanguages.Clear();
+        _excludedSubtitleGroups.Clear();
+        // 状态排除集合同样持久化：清除后写回空集合，刷新不会恢复成旧的收窄选择。
         if (resetStatus) await SaveStatusFilterAsync();
         await ReloadFromTopAsync();
     }

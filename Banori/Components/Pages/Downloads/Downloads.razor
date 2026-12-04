@@ -58,46 +58,163 @@
 			       aria-label="搜索下载任务" @bind="_vm.SearchText" @bind:event="oninput"/>
 			<div class="position-relative">
 				<button type="button" class="btn dropdown-toggle @(_vm.StatusFilterActive ? "btn-primary" : "btn-outline-secondary")"
-				        aria-expanded="@_statusPanelOpen" @onclick="ToggleStatusPanel">
-					状态@(_vm.StatusFilterActive ? $"（{_vm.StatusFilter.Count}/{DownloadStatusFilter.Choices.Count}）" : string.Empty)
+				        aria-expanded="@(_openFilterPanel == FilterPanel.Status)" @onclick="() => ToggleFilterPanel(FilterPanel.Status)">
+					状态@(_vm.StatusFilterActive ? $"（{_vm.CheckedStatusCount}/{_vm.AvailableStatusGroups.Count}）" : string.Empty)
 				</button>
-				@if (_statusPanelOpen)
+				@if (_openFilterPanel == FilterPanel.Status)
 				{
-					<div class="position-absolute bg-body border rounded shadow-sm p-2 mt-1 overflow-auto"
-					     style="z-index: 1055; min-width: 11rem; max-height: 20rem;">
-						<div class="d-flex justify-content-between align-items-center gap-3 border-bottom pb-1 mb-1">
-							<button type="button" class="btn btn-link btn-sm p-0" @onclick="_vm.SelectAllStatusesAsync">全选</button>
-							<button type="button" class="btn btn-link btn-sm p-0 text-body-secondary" @onclick="_vm.DeselectAllStatusesAsync">全不选</button>
-						</div>
-						@for (var i = 0; i < DownloadStatusFilter.Choices.Count; i++)
+					<div class="position-absolute bg-body border rounded shadow-sm p-2 mt-1 downloads-filter-panel">
+						@if (_vm.AvailableStatusGroups.Count == 0)
 						{
-							var group = DownloadStatusFilter.Choices[i];
-							<div class="form-check">
-								<input type="checkbox" class="form-check-input" id="status-filter-@i"
-								       checked="@_vm.StatusFilter.Contains(group)" @onchange="() => _vm.ToggleStatusFilterAsync(group)"/>
-								<label class="form-check-label" for="status-filter-@i">@DownloadStatusFilter.Text(group)</label>
+							<div class="small text-body-secondary px-1 py-1">当前无匹配项</div>
+						}
+						else
+						{
+							<div class="d-flex justify-content-between align-items-center gap-3 border-bottom pb-1 mb-1">
+								<button type="button" class="btn btn-link btn-sm p-0" @onclick="_vm.SelectAllStatusesAsync">全选</button>
+								<button type="button" class="btn btn-link btn-sm p-0 text-body-secondary" @onclick="_vm.DeselectAllStatusesAsync">全不选</button>
+							</div>
+							<div class="downloads-filter-options">
+								@for (var i = 0; i < _vm.AvailableStatusGroups.Count; i++)
+								{
+									var option = _vm.AvailableStatusGroups[i];
+									var label  = DownloadStatusFilter.Text(option.Value);
+									<div class="form-check downloads-filter-option">
+										<input type="checkbox" class="form-check-input flex-shrink-0" id="status-filter-@i"
+										       checked="@_vm.IsStatusChecked(option.Value)" @onchange="() => _vm.ToggleStatusFilterAsync(option.Value)"/>
+										<label class="form-check-label downloads-filter-option-body" for="status-filter-@i">
+											<span class="downloads-filter-label" title="@label">@label</span>
+											<span class="small text-body-secondary downloads-filter-count">(@option.Count)</span>
+										</label>
+									</div>
+								}
 							</div>
 						}
 					</div>
 				}
 			</div>
 			<div class="position-relative">
-				<button type="button" class="btn dropdown-toggle @(_vm.LanguageFilter.Count > 0 ? "btn-primary" : "btn-outline-secondary")"
-				        aria-expanded="@_languagePanelOpen" @onclick="ToggleLanguagePanel">
-					字幕语言@(_vm.LanguageFilter.Count > 0 ? $"（{_vm.LanguageFilter.Count}）" : string.Empty)
+				<button type="button" class="btn dropdown-toggle @(_vm.SiteSourceFilterActive ? "btn-primary" : "btn-outline-secondary")"
+				        aria-expanded="@(_openFilterPanel == FilterPanel.SiteSource)" @onclick="() => ToggleFilterPanel(FilterPanel.SiteSource)">
+					来源@(_vm.SiteSourceFilterActive ? $"（{_vm.CheckedSiteSourceCount}/{_vm.AvailableSiteSources.Count}）" : string.Empty)
 				</button>
-				@if (_languagePanelOpen)
+				@if (_openFilterPanel == FilterPanel.SiteSource)
 				{
-					<div class="position-absolute bg-body border rounded shadow-sm p-2 mt-1 overflow-auto"
-					     style="z-index: 1055; min-width: 8rem; max-height: 20rem;">
-						@for (var i = 0; i < _vm.AvailableLanguages.Count; i++)
+					<div class="position-absolute bg-body border rounded shadow-sm p-2 mt-1 downloads-filter-panel">
+						@if (_vm.AvailableSiteSources.Count == 0)
 						{
-							var language = _vm.AvailableLanguages[i];
-							<div class="form-check">
-								<input type="checkbox" class="form-check-input" id="language-filter-@i"
-								       checked="@_vm.LanguageFilter.Contains(language)" @onchange="() => _vm.ToggleLanguageFilterAsync(language)"/>
-								<label class="form-check-label" for="language-filter-@i">@(language.Length == 0 ? "（无语言）" : language)</label>
+							<div class="small text-body-secondary px-1 py-1">当前无匹配项</div>
+						}
+						else
+						{
+							<div class="d-flex justify-content-between align-items-center gap-3 border-bottom pb-1 mb-1">
+								<button type="button" class="btn btn-link btn-sm p-0" @onclick="_vm.SelectAllSiteSourcesAsync">全选</button>
+								<button type="button" class="btn btn-link btn-sm p-0 text-body-secondary" @onclick="_vm.DeselectAllSiteSourcesAsync">全不选</button>
 							</div>
+							<div class="downloads-filter-options">
+								@for (var i = 0; i < _vm.AvailableSiteSources.Count; i++)
+								{
+									var option = _vm.AvailableSiteSources[i];
+									var label  = option.Value.Length == 0 ? "（无来源）" : option.Value;
+									<div class="form-check downloads-filter-option">
+										<input type="checkbox" class="form-check-input flex-shrink-0" id="source-filter-@i"
+										       checked="@_vm.IsSiteSourceChecked(option.Value)" @onchange="() => _vm.ToggleSiteSourceFilterAsync(option.Value)"/>
+										<label class="form-check-label downloads-filter-option-body" for="source-filter-@i">
+											<span class="downloads-filter-label" title="@label">@label</span>
+											<span class="small text-body-secondary downloads-filter-count">(@option.Count)</span>
+										</label>
+									</div>
+								}
+							</div>
+						}
+					</div>
+				}
+			</div>
+			<div class="position-relative">
+				<button type="button" class="btn dropdown-toggle @(_vm.LanguageFilterActive ? "btn-primary" : "btn-outline-secondary")"
+				        aria-expanded="@(_openFilterPanel == FilterPanel.Language)" @onclick="() => ToggleFilterPanel(FilterPanel.Language)">
+					字幕语言@(_vm.LanguageFilterActive ? $"（{_vm.CheckedLanguageCount}/{_vm.AvailableLanguages.Count}）" : string.Empty)
+				</button>
+				@if (_openFilterPanel == FilterPanel.Language)
+				{
+					<div class="position-absolute bg-body border rounded shadow-sm p-2 mt-1 downloads-filter-panel">
+						@if (_vm.AvailableLanguages.Count == 0)
+						{
+							<div class="small text-body-secondary px-1 py-1">当前无匹配项</div>
+						}
+						else
+						{
+							<div class="d-flex justify-content-between align-items-center gap-3 border-bottom pb-1 mb-1">
+								<button type="button" class="btn btn-link btn-sm p-0" @onclick="_vm.SelectAllLanguagesAsync">全选</button>
+								<button type="button" class="btn btn-link btn-sm p-0 text-body-secondary" @onclick="_vm.DeselectAllLanguagesAsync">全不选</button>
+							</div>
+							<div class="downloads-filter-options">
+								@for (var i = 0; i < _vm.AvailableLanguages.Count; i++)
+								{
+									var option = _vm.AvailableLanguages[i];
+									var label  = option.Value.Length == 0 ? "（无语言）" : option.Value;
+									<div class="form-check downloads-filter-option">
+										<input type="checkbox" class="form-check-input flex-shrink-0" id="language-filter-@i"
+										       checked="@_vm.IsLanguageChecked(option.Value)" @onchange="() => _vm.ToggleLanguageFilterAsync(option.Value)"/>
+										<label class="form-check-label downloads-filter-option-body" for="language-filter-@i">
+											<span class="downloads-filter-label" title="@label">@label</span>
+											<span class="small text-body-secondary downloads-filter-count">(@option.Count)</span>
+										</label>
+									</div>
+								}
+							</div>
+						}
+					</div>
+				}
+			</div>
+			<div class="position-relative">
+				<button type="button" class="btn dropdown-toggle @(_vm.SubtitleGroupFilterActive ? "btn-primary" : "btn-outline-secondary")"
+				        aria-expanded="@(_openFilterPanel == FilterPanel.SubtitleGroup)" @onclick="() => ToggleFilterPanel(FilterPanel.SubtitleGroup)">
+					字幕组@(_vm.SubtitleGroupFilterActive ? $"（{_vm.CheckedSubtitleGroupCount}/{_vm.AvailableSubtitleGroups.Count}）" : string.Empty)
+				</button>
+				@if (_openFilterPanel == FilterPanel.SubtitleGroup)
+				{
+					var visibleGroups = FilteredSubtitleGroupOptions();
+					<div class="position-absolute bg-body border rounded shadow-sm p-2 mt-1 downloads-filter-panel downloads-filter-panel-wide">
+						@if (_vm.AvailableSubtitleGroups.Count == 0)
+						{
+							<div class="small text-body-secondary px-1 py-1">当前无匹配项</div>
+						}
+						else
+						{
+							<div class="d-flex justify-content-between align-items-center gap-3 border-bottom pb-1 mb-1">
+								<button type="button" class="btn btn-link btn-sm p-0" @onclick="_vm.SelectAllSubtitleGroupsAsync">全选</button>
+								<button type="button" class="btn btn-link btn-sm p-0 text-body-secondary" @onclick="_vm.DeselectAllSubtitleGroupsAsync">全不选</button>
+							</div>
+							@if (_vm.AvailableSubtitleGroups.Count > SubtitleGroupSearchThreshold)
+							{
+								<div class="mb-1">
+									<input type="search" class="form-control form-control-sm" placeholder="筛选字幕组…"
+									       aria-label="筛选字幕组" @bind="_subtitleGroupSearch" @bind:event="oninput"/>
+								</div>
+							}
+							@if (visibleGroups.Count == 0)
+							{
+								<div class="small text-body-secondary px-1 py-1">没有匹配的字幕组</div>
+							}
+							else
+							{
+								<div class="downloads-filter-options">
+									@for (var i = 0; i < visibleGroups.Count; i++)
+									{
+										var option = visibleGroups[i];
+										var label  = SubtitleGroupFilterLabel(option.Value);
+										<div class="form-check downloads-filter-option">
+											<input type="checkbox" class="form-check-input flex-shrink-0" id="group-filter-@i"
+											       checked="@_vm.IsSubtitleGroupChecked(option.Value)" @onchange="() => _vm.ToggleSubtitleGroupFilterAsync(option.Value)"/>
+											<label class="form-check-label downloads-filter-option-body" for="group-filter-@i">
+												<span class="downloads-filter-label" title="@label">@label</span>
+												<span class="small text-body-secondary downloads-filter-count">(@option.Count)</span>
+											</label>
+										</div>
+									}
+								</div>
+							}
 						}
 					</div>
 				}
@@ -550,6 +667,16 @@
 		Files
 	}
 
+	private enum FilterPanel
+	{
+		Status,
+		SiteSource,
+		Language,
+		SubtitleGroup
+	}
+
+	private const int SubtitleGroupSearchThreshold = 8;
+
 	private readonly CancellationTokenSource                 _cts                = new();
 	private readonly Lock                                    _changeLock         = new();
 	private readonly HashSet<Guid>                           _pendingChangedIds  = [];
@@ -561,8 +688,8 @@
 	private          Task?                                   _refreshLoop;
 	private          DownloadIntakeActions?                  _intakeActions;
 	private          RssDownloadResult?                      _rssResult;
-	private          bool                                    _statusPanelOpen;
-	private          bool                                    _languagePanelOpen;
+	private          FilterPanel?                            _openFilterPanel;
+	private          string                                  _subtitleGroupSearch = string.Empty;
 	private          bool                                    _detailsExpanded;
 	private          DetailTab                               _activeTab          = DetailTab.Details;
 	private          bool                                    _contextMenuOpen;
@@ -893,22 +1020,29 @@
 	/// <summary>浮层互斥打开：点按钮切换开合，勾选选项不影响开合。</summary>
 	private void CloseFilterPanels()
 	{
-		_statusPanelOpen   = false;
-		_languagePanelOpen = false;
+		_openFilterPanel     = null;
+		_subtitleGroupSearch = string.Empty;
 	}
 
-	private void ToggleStatusPanel()
+	private void ToggleFilterPanel(FilterPanel panel)
 	{
-		_statusPanelOpen   = !_statusPanelOpen;
-		_languagePanelOpen = false;
+		_openFilterPanel = _openFilterPanel == panel ? null : panel;
+		if (_openFilterPanel != FilterPanel.SubtitleGroup) _subtitleGroupSearch = string.Empty;
 		_intakeActions?.ClosePanels();
 	}
 
-	private void ToggleLanguagePanel()
+	private static string SubtitleGroupFilterLabel(string value) => value.Length == 0 ? "（无字幕组）" : value;
+
+	private IReadOnlyList<DownloadFilterOption<string>> FilteredSubtitleGroupOptions()
 	{
-		_languagePanelOpen = !_languagePanelOpen;
-		_statusPanelOpen   = false;
-		_intakeActions?.ClosePanels();
+		if (_vm.AvailableSubtitleGroups.Count <= SubtitleGroupSearchThreshold)
+			return _vm.AvailableSubtitleGroups;
+		var keyword = _subtitleGroupSearch.Trim();
+		if (keyword.Length == 0) return _vm.AvailableSubtitleGroups;
+		return _vm.AvailableSubtitleGroups
+		          .Where(option => SubtitleGroupFilterLabel(option.Value)
+		                    .Contains(keyword, StringComparison.OrdinalIgnoreCase))
+		          .ToList();
 	}
 
 	/// <summary>串行前台刷新循环：数据库提交通知立即唤醒，15 秒兜底；页面隐藏时暂停。</summary>

@@ -78,7 +78,10 @@ public sealed class DownloadTaskQueriesVirtualListTests(ITestOutputHelper output
 
         Assert.Empty(empty);
         Assert.Equal(paged.Items.Select(item => item.Id), index.TaskIds);
-        Assert.Equal(paged.Languages, index.Languages);
+        Assert.Equal(paged.Facets.StatusGroups, index.Facets.StatusGroups);
+        Assert.Equal(paged.Facets.SiteSources, index.Facets.SiteSources);
+        Assert.Equal(paged.Facets.Languages, index.Facets.Languages);
+        Assert.Equal(paged.Facets.SubtitleGroups, index.Facets.SubtitleGroups);
         Assert.Equal(reverse, batch.Select(item => item.Id).ToList());
 
         var pendingSaveView   = batch.Single(item => item.Id == taskPendingSave.Id);
@@ -163,11 +166,20 @@ public sealed class DownloadTaskQueriesVirtualListTests(ITestOutputHelper output
 
         var filteredFilter = new DownloadTaskListFilter
         {
-            SearchText     = "BulkTask - 05",
-            StatusGroups   = new HashSet<DownloadStatusFilterGroup> { DownloadStatusFilterGroup.Completed, DownloadStatusFilterGroup.Downloading },
-            Languages      = new HashSet<string> { "简", "简日" },
-            SortColumn     = DownloadTaskSortColumn.CreatedAt,
-            SortDescending = true
+            SearchText = "BulkTask - 05",
+            ExcludedStatusGroups = new HashSet<DownloadStatusFilterGroup>
+            {
+                DownloadStatusFilterGroup.WaitingSubmit,
+                DownloadStatusFilterGroup.WaitingAddConfirm,
+                DownloadStatusFilterGroup.PreparingChecking,
+                DownloadStatusFilterGroup.Paused,
+                DownloadStatusFilterGroup.Failed,
+                DownloadStatusFilterGroup.Lost,
+                DownloadStatusFilterGroup.Replaced
+            },
+            ExcludedLanguages = new HashSet<string> { "繁", "" },
+            SortColumn        = DownloadTaskSortColumn.CreatedAt,
+            SortDescending    = true
         };
         var swFiltered    = Stopwatch.StartNew();
         var filteredIndex = await queries.ListIdsAsync(filteredFilter);
@@ -188,7 +200,7 @@ public sealed class DownloadTaskQueriesVirtualListTests(ITestOutputHelper output
         output.WriteLine($"10k GetDetailAsync (1 row): {swDetail.ElapsedMilliseconds} ms");
 
         Assert.Equal(10_000, allIndex.TaskIds.Count);
-        Assert.Equal(["简", "简日", "繁", ""], allIndex.Languages);
+        Assert.Equal(["简", "简日", "繁", ""], allIndex.Facets.Languages.Select(option => option.Value).ToArray());
         Assert.Equal(tailSliceIds, tailSlice.Select(item => item.Id).ToArray());
         Assert.NotNull(detail);
         Assert.Equal(tailSliceIds[25], detail.Id);

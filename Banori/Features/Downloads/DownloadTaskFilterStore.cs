@@ -11,41 +11,56 @@ public sealed record DownloadTaskSortPreference(DownloadTaskSortColumn Column, b
 }
 
 /// <summary>
-///     下载任务列表状态筛选与排序偏好的持久化：刷新或重新进入页面后恢复用户的勾选与排序选择。
-///     状态筛选未保存过时按全部勾选（等于不限制状态）；保存空集合表示一个状态都不显示，两者必须能区分。
+///     下载任务列表状态筛选与排序偏好的持久化：刷新或重新进入页面后恢复用户的排除勾选与排序选择。
+///     状态筛选以排除集合保存：未保存或空集合均表示全部状态默认勾选，新出现的状态天然默认显示；
+///     旧版本保存的“已勾选状态集合”在尚未写入新键时自动折算为排除集合以平滑过渡。
 /// </summary>
 public sealed class DownloadTaskFilterStore(IApplicationSettingStore settingStore)
 {
-    public const string StatusGroupsKey = "Downloads.StatusFilter";
-    public const string SortKey         = "Downloads.Sort";
+    public const string ExcludedStatusGroupsKey = "Downloads.ExcludedStatusFilter";
+    public const string StatusGroupsKey         = "Downloads.StatusFilter";
+    public const string SortKey                 = "Downloads.Sort";
 
     private static readonly JsonSerializerOptions SerializerOptions =
         new() { Converters = { new JsonStringEnumConverter() } };
 
-    /// <summary>读取已保存的勾选分组；未保存或内容无法解析（含已移除的枚举名）时回退为全部勾选。</summary>
-    public async Task<IReadOnlySet<DownloadStatusFilterGroup>> GetStatusGroupsAsync(
+    /// <summary>读取已保存的排除状态分组；未保存或内容无法解析（含已移除的枚举名）时回退为空集合（全部勾选）。</summary>
+    public async Task<IReadOnlySet<DownloadStatusFilterGroup>> GetExcludedStatusGroupsAsync(
         CancellationToken cancellationToken = default)
     {
-        var json = await settingStore.GetAsync(StatusGroupsKey, cancellationToken);
-        if (string.IsNullOrWhiteSpace(json)) return DownloadStatusFilter.CreateAllGroups();
+        var excludedJson = await settingStore.GetAsync(ExcludedStatusGroupsKey, cancellationToken);
+        if (!string.IsNullOrWhiteSpace(excludedJson))
+            return ParseGroupSet(excludedJson) ?? new HashSet<DownloadStatusFilterGroup>();
+
+        var legacyJson = await settingStore.GetAsync(StatusGroupsKey, cancellationToken);
+        if (string.IsNullOrWhiteSpace(legacyJson)) return new HashSet<DownloadStatusFilterGroup>();
+
+        var legacyIncluded = ParseGroupSet(legacyJson);
+        if (legacyIncluded is null) return new HashSet<DownloadStatusFilterGroup>();
+
+        var excluded = DownloadStatusFilter.CreateAllGroups();
+        excluded.ExceptWith(legacyIncluded);
+        return excluded;
+    }
+
+    /// <summary>保存当前排除的状态分组；空集合表示全部状态默认勾选。</summary>
+    public Task SaveExcludedStatusGroupsAsync(
+        IReadOnlySet<DownloadStatusFilterGroup> excludedGroups, CancellationToken cancellationToken = default) =>
+        settingStore.SetAsync(ExcludedStatusGroupsKey,
+                              JsonSerializer.Serialize(excludedGroups.ToArray(), SerializerOptions), cancellationToken);
+
+    private static HashSet<DownloadStatusFilterGroup>? ParseGroupSet(string json)
+    {
         try
         {
             var groups = JsonSerializer.Deserialize<DownloadStatusFilterGroup[]>(json, SerializerOptions);
-            return groups is null
-                ? DownloadStatusFilter.CreateAllGroups()
-                : new HashSet<DownloadStatusFilterGroup>(groups);
+            return groups is null ? null : new HashSet<DownloadStatusFilterGroup>(groups);
         }
         catch (JsonException)
         {
-            return DownloadStatusFilter.CreateAllGroups();
+            return null;
         }
     }
-
-    /// <summary>保存当前勾选：空集合同样写入，作为“全不勾选”的明确记录。</summary>
-    public Task SaveStatusGroupsAsync(
-        IReadOnlySet<DownloadStatusFilterGroup> groups, CancellationToken cancellationToken = default) =>
-        settingStore.SetAsync(StatusGroupsKey,
-                              JsonSerializer.Serialize(groups.ToArray(), SerializerOptions), cancellationToken);
 
     /// <summary>读取已保存的排序偏好；未保存或内容无法解析（含无效或已移除的枚举值）时回退为默认排序。</summary>
     public async Task<DownloadTaskSortPreference> GetSortAsync(CancellationToken cancellationToken = default)
