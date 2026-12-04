@@ -56,6 +56,38 @@ public sealed class DownloadTaskQueries(
         return (await LoadSummariesByIdsAsync(db, [taskId], cancellationToken)).SingleOrDefault();
     }
 
+    /// <summary>按任务 ID 读取已持久化的原始 .torrent 字节与安全文件名；任务不存在或字节为空时返回 null。</summary>
+    public async Task<DownloadTaskTorrentPayload?> GetTorrentFileAsync(
+        Guid taskId, CancellationToken cancellationToken = default)
+    {
+        await using var db = await dbContextFactory.CreateDbContextAsync(cancellationToken);
+        var row = await db.DownloadTasks.AsNoTracking()
+                          .Where(task => task.Id == taskId)
+                          .Select(task => new { task.TorrentFile, task.NamingSnapshot, task.InfoHash })
+                          .SingleOrDefaultAsync(cancellationToken);
+        if (row is null || row.TorrentFile.Length == 0) return null;
+
+        var baseName = !string.IsNullOrWhiteSpace(row.NamingSnapshot) ? row.NamingSnapshot :
+                       !string.IsNullOrWhiteSpace(row.InfoHash)       ? row.InfoHash : taskId.ToString("N");
+        return new DownloadTaskTorrentPayload(row.TorrentFile, BuildTorrentFileName(baseName, taskId));
+    }
+
+    private static string BuildTorrentFileName(string rawName, Guid taskId)
+    {
+        var cleaned = new StringBuilder(rawName.Length + 8);
+        foreach (var ch in rawName.Trim())
+        {
+            if (char.IsControl(ch) || ch is '<' or '>' or ':' or '"' or '/' or '\\' or '|' or '?' or '*')
+                cleaned.Append('_');
+            else
+                cleaned.Append(ch);
+        }
+
+        var name = cleaned.ToString().Trim().TrimEnd('.');
+        if (name.Length == 0) name = taskId.ToString("N");
+        return name.EndsWith(".torrent", StringComparison.OrdinalIgnoreCase) ? name : $"{name}.torrent";
+    }
+
     private async Task<DownloadTaskIndexSnapshot> QuerySnapshotAsync(
         ApplicationDbContext db, DownloadTaskListFilter filter, CancellationToken cancellationToken)
     {
@@ -326,7 +358,8 @@ public sealed class DownloadTaskQueries(
                                                               task.AttemptCount,
                                                               task.PathDecision,
                                                               task.PendingSavePath != null ||
-                                                              task.Files.Any(file => file.PendingRenameTo != null)))
+                                                              task.Files.Any(file => file.PendingRenameTo != null),
+                                                              task.TorrentFile.Length > 0))
                            .ToListAsync(cancellationToken);
         if (rows.Count == 0) return [];
 
@@ -483,7 +516,8 @@ public sealed class DownloadTaskQueries(
             PathDecisionRelatedNaming = decision?.RelatedTaskId is { } decisionRelatedId
                 ? relatedNames.GetValueOrDefault(decisionRelatedId)
                 : null,
-            HasPendingFileMoves = row.HasPendingFileMoves
+            HasPendingFileMoves = row.HasPendingFileMoves,
+            HasTorrentFile      = row.HasTorrentFile
         };
     }
 
@@ -523,7 +557,8 @@ public sealed class DownloadTaskQueries(
         DateTimeOffset?             TorrentMissingAtUtc,
         int                         AttemptCount,
         string?                     PathDecision,
-        bool                        HasPendingFileMoves);
+        bool                        HasPendingFileMoves,
+        bool                        HasTorrentFile);
 
     public static bool DefaultSortDescending(DownloadTaskSortColumn column) => column switch
     {

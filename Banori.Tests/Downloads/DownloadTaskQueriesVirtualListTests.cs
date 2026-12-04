@@ -114,7 +114,33 @@ public sealed class DownloadTaskQueriesVirtualListTests(ITestOutputHelper output
         Assert.Equal("Detail - Replaced", detail.ReplacesNaming);
         Assert.Equal("GroupX", detail.SubtitleGroup);
         Assert.Equal("简", detail.SubtitleLanguage);
+        Assert.False(detail.HasTorrentFile);
         Assert.Null(missing);
+    }
+
+    [Fact]
+    public async Task GetTorrentFileAsync_ReturnsBytesWithSanitizedFileName_AndNullWhenEmpty()
+    {
+        using var harness     = await DownloadServiceTests.CreateHarnessForPageTestsAsync();
+        var       torrentData = TestTorrentBytes.Create("Export-Test-01");
+        var       withTorrent = DownloadTaskListTestSeed.NewTask("番名: E01/v2?", DownloadTaskListTestSeed.At(0));
+        withTorrent.TorrentFile = torrentData;
+        var emptyTorrent = DownloadTaskListTestSeed.NewTask("空种子任务", DownloadTaskListTestSeed.At(1));
+        await DownloadTaskListTestSeed.SeedAsync(harness, [withTorrent, emptyTorrent]);
+
+        var queries = CreateQueries(harness);
+        var views   = await queries.GetSummariesByIdsAsync([withTorrent.Id, emptyTorrent.Id]);
+        var payload = await queries.GetTorrentFileAsync(withTorrent.Id);
+        var empty   = await queries.GetTorrentFileAsync(emptyTorrent.Id);
+        var missing = await queries.GetTorrentFileAsync(Guid.NewGuid());
+
+        Assert.Multiple(() => Assert.True(views.Single(view => view.Id == withTorrent.Id).HasTorrentFile),
+                        () => Assert.False(views.Single(view => view.Id == emptyTorrent.Id).HasTorrentFile),
+                        () => Assert.NotNull(payload),
+                        () => Assert.Equal(torrentData, payload!.Bytes),
+                        () => Assert.Equal("番名_ E01_v2_.torrent", payload!.FileName),
+                        () => Assert.Null(empty),
+                        () => Assert.Null(missing));
     }
 
     [Fact]

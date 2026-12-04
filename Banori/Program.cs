@@ -339,6 +339,18 @@ internal class Program
                     async (QbittorrentHookService hook, HttpRequest request, CancellationToken cancellationToken) =>
                         await HandleQbittorrentHookAsync(hook, request, true, cancellationToken))
            .DisableAntiforgery();
+        // 下载任务原始 .torrent 导出：需登录鉴权，并禁止缓存以免私有 tracker passkey 落盘到代理缓存。
+        app.MapGet("/downloads/{id:guid}/torrent",
+                   async (Guid id, DownloadTaskQueries queries, HttpResponse response,
+                          CancellationToken cancellationToken) =>
+                   {
+                       response.Headers.CacheControl = "no-store";
+                       var payload = await queries.GetTorrentFileAsync(id, cancellationToken);
+                       return payload is null
+                           ? Results.Text("该任务没有可下载的种子文件。", statusCode : StatusCodes.Status404NotFound)
+                           : Results.File(payload.Bytes, "application/x-bittorrent", payload.FileName);
+                   })
+           .RequireAuthorization();
         app.MapRazorComponents<App>().AddInteractiveServerRenderMode();
         app.MapAdditionalIdentityEndpoints();
     }

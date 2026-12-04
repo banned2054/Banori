@@ -789,6 +789,9 @@ public sealed record DownloadTaskView
     /// <summary>存在未确认完成的保存位置移动或文件改名（完成后的归档移动、准备期的布局请求）。</summary>
     public bool HasPendingFileMoves { get; init; }
 
+    /// <summary>数据库中是否保存了可下载的原始 .torrent 字节。</summary>
+    public bool HasTorrentFile { get; init; }
+
     /// <summary>
     ///     从持久状态派生的界面工作阶段：先按任务状态与暂停来源分类，准备暂停下再按隔离、校验意图
     ///     与准备阶段细分等待位置。展示允许「准备/校验 → 完成」，不虚构下载过程。
@@ -1292,6 +1295,9 @@ public sealed record DownloadTaskListFilter
 
     public int PageSize { get; init; } = DefaultPageSize;
 }
+
+/// <summary>下载任务原始种子文件的导出载荷：字节内容与清洗后的 .torrent 文件名。</summary>
+public sealed record DownloadTaskTorrentPayload(byte[] Bytes, string FileName);
 
 /// <summary>无页码虚拟列表的有序任务索引快照：完整有序任务 ID 列表与四维联动筛选候选项。</summary>
 public sealed record DownloadTaskIndexSnapshot(
