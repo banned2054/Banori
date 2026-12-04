@@ -26,12 +26,17 @@ public sealed class CandidateEligibilityPolicyTests
     }
 
     [Fact]
-    public void Evaluate_MultipleEpisode_NeedsReview()
+    public void Evaluate_MultipleEpisode_FollowsResolutionAllowList()
     {
-        var decision = new CandidateEligibilityPolicy()
-           .Evaluate(Candidate("MultipleEpisode"), Config(EnumResolution.R1080P));
+        var policy = new CandidateEligibilityPolicy();
 
-        Assert.Equal(EligibilityStatus.NeedsReview, decision.Status);
+        var eligible = policy.Evaluate(Candidate("MultipleEpisode", EnumResolution.R1080P, 0),
+                                       Config(EnumResolution.R1080P));
+        var ineligible = policy.Evaluate(Candidate("MultipleEpisode", EnumResolution.R720P, 0),
+                                         Config(EnumResolution.R1080P));
+
+        Assert.Equal(EligibilityStatus.Eligible, eligible.Status);
+        Assert.Equal(EligibilityStatus.Ineligible, ineligible.Status);
     }
 
     [Fact]

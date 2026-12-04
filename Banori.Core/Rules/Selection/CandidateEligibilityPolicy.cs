@@ -25,10 +25,8 @@ public sealed class CandidateEligibilityPolicy
         ArgumentNullException.ThrowIfNull(candidate);
         ArgumentNullException.ThrowIfNull(config);
 
-        if (string.Equals(candidate.MediaType, "MultipleEpisode", StringComparison.Ordinal))
-            return new EligibilityDecision(EligibilityStatus.NeedsReview, "首版不自动处理多集合集。");
-
-        if (candidate.Episode < 0)
+        if (!string.Equals(candidate.MediaType, "MultipleEpisode", StringComparison.Ordinal) &&
+            candidate.Episode < 0)
             return new EligibilityDecision(EligibilityStatus.NeedsReview, "集数无法可靠判定，需要人工确认。");
 
         if (config.AllowedResolutions.Count > 0 &&

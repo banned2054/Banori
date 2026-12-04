@@ -1,5 +1,6 @@
 using Banned.AniParser;
 using Banned.AniParser.Models;
+using Banned.AniParser.Models.Enums;
 using Banori.Core.Rules;
 using Banori.Core.Rules.Selection;
 using Banori.Core.Subjects;
@@ -10,6 +11,7 @@ using Banori.Features.Downloads;
 using Banori.Integrations;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.EntityFrameworkCore;
+using System.Text.RegularExpressions;
 
 namespace Banori.Features.Subscriptions;
 
@@ -85,12 +87,62 @@ public sealed class FeedItemEvaluator(
         }
 
         await EvaluateWithSubjectAsync(itemId, parsed, subjectId.Value, normalizedTitle,
-                                       item.PublishedAtUtc, item.StableId, feedSite, sourceScope, cancellationToken);
+                                       item.PublishedAtUtc, item.StableId, feedSite, sourceScope,
+                                       saveTitleMapping : normalizedTitle.Length > 0, cancellationToken);
+    }
+
+    /// <summary>
+    ///     使用当前版本 AniParser 与自动 Subject 关联重新评估单条条目（无需人工指定 Subject）。
+    ///     评估通过后触发受影响单集组的重选或多集合集的逐集裁决下载登记。
+    /// </summary>
+    public async Task<FeedItemReevaluateResult> ReevaluateAsync(
+        Guid itemId, CancellationToken cancellationToken = default)
+    {
+        var before = await LoadItemAsync(itemId, cancellationToken);
+        await EvaluateAsync(itemId, before.SubscriptionFixedSubjectId ?? before.SubjectId, cancellationToken);
+        var after = await FinalizeManualReevaluationAsync(before, itemId, cancellationToken);
+        return new FeedItemReevaluateResult(after.Status, after.Reason);
+    }
+
+    /// <summary>批量重新评估全部待处理条目（NeedsReview 与 Failed）；单条异常不中断整批。</summary>
+    public async Task<FeedItemBatchReevaluateResult> ReevaluateAllNeedsAttentionAsync(
+        CancellationToken cancellationToken = default)
+    {
+        List<Guid> ids;
+        await using (var db = await dbContextFactory.CreateDbContextAsync(cancellationToken))
+        {
+            ids = await db.FeedItems.AsNoTracking()
+                          .Where(item => item.Status == FeedItemStatus.NeedsReview ||
+                                         item.Status == FeedItemStatus.Failed)
+                          .Select(item => item.Id)
+                          .ToListAsync(cancellationToken);
+        }
+
+        var resolved = 0;
+        foreach (var id in ids)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                var result = await ReevaluateAsync(id, cancellationToken);
+                if (result.Resolved) resolved++;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+                // 单条异常留在待处理中，继续处理剩余条目。
+            }
+        }
+
+        return new FeedItemBatchReevaluateResult(ids.Count, resolved, ids.Count - resolved);
     }
 
     /// <summary>
     ///     人工指定 Subject 后重新评估的入口，与刷新评估使用完全相同的规则。
-    ///     评估完成后触发受影响组的重选：条目改组时旧组与新组都重选，
+    ///     评估完成后触发受影响组的重选或合集下载登记：条目改组时旧组与新组都重选，
     ///     即使原条目不再出现在最新 RSS 中，旧组的优胜变化也会正确落库。
     /// </summary>
     public async Task ReevaluateAsync(Guid itemId, int subjectId, CancellationToken cancellationToken = default)
@@ -99,6 +151,70 @@ public sealed class FeedItemEvaluator(
 
         var before = await LoadItemAsync(itemId, cancellationToken);
         await EvaluateAsync(itemId, subjectId, cancellationToken);
+        await FinalizeManualReevaluationAsync(before, itemId, cancellationToken);
+    }
+
+    /// <summary>
+    ///     人工补录/修正待处理条目的核心元数据（Bangumi ID、单集/多集、集数或起止集数、字幕组、字幕语言）
+    ///     并立即重新评估；通过后直接走同集择优或合集逐集裁决登记下载。
+    ///     其余技术字段（分辨率等）优先沿用当前 AniParser 解析结果，解析失败时回退已有记录与标题特征。
+    /// </summary>
+    public async Task<FeedItemReevaluateResult> ApplyManualOverrideAndReevaluateAsync(
+        Guid itemId, FeedItemManualOverride manual, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(manual);
+        if (manual.SubjectId is not { } subjectId || subjectId < 1)
+            throw new ArgumentException("请填写有效的 Bangumi Subject ID（正整数）。", nameof(manual));
+
+        if (manual.IsMultipleEpisode)
+        {
+            if (manual.StartEpisode is not { } start || start < 1 ||
+                manual.EndEpisode   is not { } end   || end   < start)
+                throw new ArgumentException("请填写有效的合集起止集数（起始集数至少为 1，且结束集数不能小于起始集数）。",
+                                            nameof(manual));
+        }
+        else
+        {
+            if (manual.Episode is not { } episode || episode < 0)
+                throw new ArgumentException("请填写有效的集数（不能小于 0）。", nameof(manual));
+        }
+
+        var before      = await LoadItemAsync(itemId, cancellationToken);
+        var feedUrl     = FeedUrlProtection.TryUnprotectUrl(_urlProtector, before.FeedUrlProtected);
+        var feedSite    = TorrentSiteSource.FromFeedUrl(feedUrl);
+        var sourceScope = SourceScopes.FromFeedUrl(feedUrl);
+
+        var parsedFromTitle = parser.Parse(before.Title);
+        var parsed          = BuildOverriddenParseResult(before, parsedFromTitle, manual);
+        var normalizedTitle = parsedFromTitle is null
+            ? string.Empty
+            : TitleNormalizer.Normalize(parsedFromTitle.Title);
+
+        await EvaluateWithSubjectAsync(itemId, parsed, subjectId, normalizedTitle,
+                                       before.PublishedAtUtc, before.StableId, feedSite, sourceScope,
+                                       saveTitleMapping : normalizedTitle.Length > 0, cancellationToken);
+
+        var after = await FinalizeManualReevaluationAsync(before, itemId, cancellationToken);
+        return new FeedItemReevaluateResult(after.Status, after.Reason);
+    }
+
+    /// <summary>人工忽略待处理条目：标记为已拒绝并写明原因，从总览待处理列表中移除。</summary>
+    public async Task IgnoreAsync(Guid itemId, CancellationToken cancellationToken = default)
+    {
+        await using var db   = await dbContextFactory.CreateDbContextAsync(cancellationToken);
+        var             item = await db.FeedItems.SingleOrDefaultAsync(value => value.Id == itemId, cancellationToken)
+                            ?? throw new KeyNotFoundException("找不到指定条目。");
+        item.Status           = FeedItemStatus.Rejected;
+        item.DecisionStatus   = ReleaseDecisionStatus.Rejected;
+        item.SelectionOutcome = SelectionOutcome.None;
+        item.Reason           = "已人工忽略。";
+        item.EvaluatedAtUtc   = timeProvider.GetUtcNow();
+        await db.SaveChangesAsync(cancellationToken);
+    }
+
+    private async Task<ItemSnapshot> FinalizeManualReevaluationAsync(
+        ItemSnapshot before, Guid itemId, CancellationToken cancellationToken)
+    {
         var after = await LoadItemAsync(itemId, cancellationToken);
 
         var keys = new List<SelectionGroupKey>();
@@ -109,18 +225,156 @@ public sealed class FeedItemEvaluator(
         // 人工重评触发的重选视为人工动作，允许重试同一优胜已失败的种子登记。
         if (keys.Count > 0)
             await selectionService.SelectAndRegisterAsync(keys, true, cancellationToken);
+
+        if (after.Status == FeedItemStatus.Accepted &&
+            string.Equals(after.MediaType, "MultipleEpisode", StringComparison.Ordinal))
+            await selectionService.RegisterCollectionItemsAsync([itemId], cancellationToken);
+
+        return await LoadItemAsync(itemId, cancellationToken);
     }
 
-    private async Task EvaluateWithSubjectAsync(Guid              itemId,          ParseResult parsed, int subjectId,
-                                                string            normalizedTitle, DateTimeOffset? publishedAtUtc,
-                                                string            stableId,        string? feedSite,
-                                                string            sourceScope,     CancellationToken cancellationToken)
+    private static ParseResult BuildOverriddenParseResult(
+        ItemSnapshot item, ParseResult? parsedFromTitle, FeedItemManualOverride manual)
     {
-        if (parsed.MediaType.ToString() == "MultipleEpisode" || parsed.Episode is null)
+        var baseResult = parsedFromTitle ?? new ParseResult
         {
-            var storedSubjectId = await TryCacheSubjectAsync(subjectId, normalizedTitle, cancellationToken);
-            await SaveParsedNeedsReviewAsync(itemId, parsed,
-                                             parsed.Episode is null ? "未能识别集数，需要人工确认。" : "首版不自动处理多集合集。",
+            Title   = item.ParsedTitle ?? item.Title,
+            Version = item.Version > 0 ? item.Version : 1
+        };
+        var resolution = manual.Resolution ??
+                         (baseResult.Resolution != EnumResolution.Unknown
+                             ? baseResult.Resolution
+                             : InferResolution(item.Resolution, item.Title));
+        var baseMediaType = parsedFromTitle?.MediaType ??
+                            (Enum.TryParse<EnumMediaType>(item.MediaType, true, out var existingMedia)
+                                ? existingMedia
+                                : EnumMediaType.SingleEpisode);
+        var mediaType = manual.IsMultipleEpisode
+            ? EnumMediaType.MultipleEpisode
+            : baseMediaType == EnumMediaType.MultipleEpisode
+                ? EnumMediaType.SingleEpisode
+                : baseMediaType;
+        var language = manual.Language ??
+                       (baseResult.Language != EnumLanguage.None
+                           ? baseResult.Language
+                           : Enum.TryParse<EnumLanguage>(item.Language, true, out var existingLanguage)
+                               ? existingLanguage
+                               : EnumLanguage.None);
+        return new ParseResult
+        {
+            Title         = baseResult.Title,
+            MediaType     = mediaType,
+            Episode       = manual.IsMultipleEpisode ? null : manual.Episode,
+            StartEpisode  = manual.IsMultipleEpisode ? manual.StartEpisode : null,
+            EndEpisode    = manual.IsMultipleEpisode ? manual.EndEpisode : null,
+            Version       = baseResult.Version,
+            Group         = string.IsNullOrWhiteSpace(manual.Group) ? string.Empty : manual.Group.Trim(),
+            GroupType     = baseResult.GroupType,
+            Language      = language,
+            SubtitleType  = baseResult.SubtitleType,
+            Resolution    = resolution,
+            Source        = baseResult.Source,
+            WebSource     = baseResult.WebSource,
+            VideoCodec    = baseResult.VideoCodec,
+            AudioCodec    = baseResult.AudioCodec,
+            ColorBitDepth = baseResult.ColorBitDepth
+        };
+    }
+
+    private static EnumResolution InferResolution(string? storedResolution, string title)
+    {
+        if (Enum.TryParse<EnumResolution>(storedResolution, true, out var parsed) && parsed != EnumResolution.Unknown)
+            return parsed;
+
+        if (Regex.IsMatch(title, @"(?i)(?:2160p|4k|uhd)")) return EnumResolution.R4K;
+        if (Regex.IsMatch(title, @"(?i)(?:1440p|2k)")) return EnumResolution.R2K;
+        if (Regex.IsMatch(title, @"(?i)1080p")) return EnumResolution.R1080P;
+        if (Regex.IsMatch(title, @"(?i)720p")) return EnumResolution.R720P;
+        if (Regex.IsMatch(title, @"(?i)480p")) return EnumResolution.R480P;
+        return EnumResolution.Unknown;
+    }
+
+    private async Task EvaluateWithSubjectAsync(Guid              itemId,           ParseResult parsed, int subjectId,
+                                                string            normalizedTitle,  DateTimeOffset? publishedAtUtc,
+                                                string            stableId,         string? feedSite,
+                                                string            sourceScope,      bool saveTitleMapping,
+                                                CancellationToken cancellationToken)
+    {
+        var isMultiple = parsed.MediaType == EnumMediaType.MultipleEpisode;
+        if (isMultiple)
+        {
+            if (parsed.StartEpisode is not { } start || start < 1 ||
+                parsed.EndEpisode   is not { } end   || end   < start)
+            {
+                var storedSubjectId = await TryCacheSubjectAsync(subjectId, normalizedTitle, saveTitleMapping,
+                                                                 cancellationToken);
+                await SaveParsedNeedsReviewAsync(itemId, parsed, "未能识别合集起止集数，需要人工确认。",
+                                                 cancellationToken, storedSubjectId, sourceScope);
+                return;
+            }
+
+            SubjectMetadata collectionSubject;
+            try
+            {
+                collectionSubject = await subjectCache.EnsureAsync(subjectId, cancellationToken);
+                if (saveTitleMapping && normalizedTitle.Length > 0)
+                    await subjectCache.SaveTitleMappingAsync(normalizedTitle, subjectId, cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+                await SaveParsedNeedsReviewAsync(itemId, parsed, "读取 Bangumi Subject 失败，可稍后重新评估。",
+                                                 cancellationToken, sourceScope : sourceScope);
+                return;
+            }
+
+            var collectionConfig = await ruleProvider.GetAsync(cancellationToken);
+            var collectionCandidate = new EpisodeCandidate
+            {
+                FeedItemId     = itemId,
+                SubjectId      = collectionSubject.Id,
+                MediaType      = parsed.MediaType.ToString(),
+                Episode        = 0,
+                Group          = parsed.Group ?? string.Empty,
+                Language       = parsed.Language,
+                Resolution     = parsed.Resolution,
+                Version        = parsed.Version,
+                PublishedAtUtc = publishedAtUtc,
+                StableId       = stableId
+            };
+            var collectionEligibility = eligibilityPolicy.Evaluate(collectionCandidate, collectionConfig);
+            var collectionStatus      = MapStatus(collectionEligibility.Status);
+            var collectionDecision    = MapDecisionStatus(collectionEligibility.Status);
+            var collectionPreference = string.IsNullOrWhiteSpace(parsed.Group)
+                ? parsed.Language.ToString()
+                : parsed.Group;
+            var episodeText        = ReleaseNamePreviewPolicy.FormatEpisodeText(parsed)!;
+            var collectionTemplate = await namingTemplateStore.GetCollectionTemplateAsync(cancellationToken);
+            var collectionIngredients = NamingIngredientsComposer.Compose(parsed, episodeText, collectionPreference,
+                                                                          feedSite, collectionSubject.Id,
+                                                                          collectionSubject.Name,
+                                                                          collectionSubject.NameCn,
+                                                                          collectionSubject.Platform,
+                                                                          collectionSubject.AirDate);
+            var collectionPreview = namingPolicy.Create(collectionIngredients with { Template = collectionTemplate });
+
+            await SaveAnalysisAsync(itemId,
+                                    CreateAnalysis(parsed, collectionStatus, collectionSubject.Id,
+                                                   collectionSubject.DisplayName, collectionDecision,
+                                                   collectionPreference, collectionEligibility.Reason,
+                                                   collectionPreview, null, collectionIngredients.ToJson()),
+                                    cancellationToken, sourceScope);
+            return;
+        }
+
+        if (parsed.Episode is null)
+        {
+            var storedSubjectId = await TryCacheSubjectAsync(subjectId, normalizedTitle, saveTitleMapping,
+                                                             cancellationToken);
+            await SaveParsedNeedsReviewAsync(itemId, parsed, "未能识别集数，需要人工确认。",
                                              cancellationToken, storedSubjectId, sourceScope);
             return;
         }
@@ -141,7 +395,8 @@ public sealed class FeedItemEvaluator(
                 // 标题映射指向修正前的原始 Subject，其元数据一并落库以满足映射外键。
                 await subjectCache.EnsureAsync(subjectId, cancellationToken);
 
-            await subjectCache.SaveTitleMappingAsync(normalizedTitle, subjectId, cancellationToken);
+            if (saveTitleMapping && normalizedTitle.Length > 0)
+                await subjectCache.SaveTitleMappingAsync(normalizedTitle, subjectId, cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -170,24 +425,14 @@ public sealed class FeedItemEvaluator(
             PublishedAtUtc = publishedAtUtc,
             StableId       = stableId
         };
-        var eligibility = eligibilityPolicy.Evaluate(candidate, config);
-        var status = eligibility.Status switch
-        {
-            EligibilityStatus.Eligible   => FeedItemStatus.Accepted,
-            EligibilityStatus.Ineligible => FeedItemStatus.Rejected,
-            _                            => FeedItemStatus.NeedsReview
-        };
-        var decisionStatus = eligibility.Status switch
-        {
-            EligibilityStatus.Eligible   => ReleaseDecisionStatus.Accepted,
-            EligibilityStatus.Ineligible => ReleaseDecisionStatus.Rejected,
-            _                            => ReleaseDecisionStatus.NeedsReview
-        };
+        var eligibility    = eligibilityPolicy.Evaluate(candidate, config);
+        var status         = MapStatus(eligibility.Status);
+        var decisionStatus = MapDecisionStatus(eligibility.Status);
         // 命名后缀优先用字幕组名；同一规则下优胜确定时的命名快照与该预览一致。
         var preference       = string.IsNullOrWhiteSpace(parsed.Group) ? parsed.Language.ToString() : parsed.Group;
         var correctionReason = correction.Reason == "未应用集数修正规则。" ? string.Empty : $" {correction.Reason}";
         // 命名模板的 {source} 令牌取订阅 RSS 地址判定的来源站点（mikan/anibt），未知来源不渲染。
-        var siteSource       = feedSite;
+        var siteSource     = feedSite;
         var namingTemplate = await namingTemplateStore.GetAsync(cancellationToken);
         // 预览按当前模板实时渲染，命名要素不保存模板快照，仅保留 AniParser 与 Bangumi 字段。
         var ingredients = NamingIngredientsComposer.Compose(parsed,
@@ -204,14 +449,31 @@ public sealed class FeedItemEvaluator(
                                 cancellationToken, sourceScope);
     }
 
+    private static FeedItemStatus MapStatus(EligibilityStatus status) => status switch
+    {
+        EligibilityStatus.Eligible   => FeedItemStatus.Accepted,
+        EligibilityStatus.Ineligible => FeedItemStatus.Rejected,
+        _                            => FeedItemStatus.NeedsReview
+    };
+
+    private static ReleaseDecisionStatus MapDecisionStatus(EligibilityStatus status) => status switch
+    {
+        EligibilityStatus.Eligible   => ReleaseDecisionStatus.Accepted,
+        EligibilityStatus.Ineligible => ReleaseDecisionStatus.Rejected,
+        _                            => ReleaseDecisionStatus.NeedsReview
+    };
+
     private async Task<ItemSnapshot> LoadItemAsync(Guid itemId, CancellationToken cancellationToken)
     {
         await using var db = await dbContextFactory.CreateDbContextAsync(cancellationToken);
         return await db.FeedItems.AsNoTracking()
                        .Where(value => value.Id == itemId)
-                       .Select(value => new ItemSnapshot(value.Id, value.Title, value.Link, value.SubjectId,
-                                                         value.MediaType, value.Episode, value.PublishedAtUtc,
-                                                         value.StableId, value.Subscription.ProxyId,
+                       .Select(value => new ItemSnapshot(value.Id, value.Title, value.ParsedTitle, value.Link,
+                                                         value.Status, value.Reason, value.SubjectId,
+                                                         value.Subscription.FixedSubjectId, value.MediaType,
+                                                         value.Episode, value.Version, value.Language, value.Resolution,
+                                                         value.PublishedAtUtc, value.StableId,
+                                                         value.Subscription.ProxyId,
                                                          value.Subscription.FeedUrlProtected, value.SourceScope))
                        .SingleOrDefaultAsync(cancellationToken)
             ?? throw new KeyNotFoundException("找不到指定条目。");
@@ -226,13 +488,14 @@ public sealed class FeedItemEvaluator(
         return new SelectionGroupKey(item.SubjectId.Value, item.MediaType, item.Episode.Value, item.SourceScope);
     }
 
-    private async Task<int?> TryCacheSubjectAsync(int               subjectId, string normalizedTitle,
+    private async Task<int?> TryCacheSubjectAsync(int subjectId, string normalizedTitle, bool saveTitleMapping,
                                                   CancellationToken cancellationToken)
     {
         try
         {
             var subject = await subjectCache.EnsureAsync(subjectId, cancellationToken);
-            await subjectCache.SaveTitleMappingAsync(normalizedTitle, subjectId, cancellationToken);
+            if (saveTitleMapping && normalizedTitle.Length > 0)
+                await subjectCache.SaveTitleMappingAsync(normalizedTitle, subjectId, cancellationToken);
             return subject.Id;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -335,10 +598,17 @@ public sealed class FeedItemEvaluator(
     private sealed record ItemSnapshot(
         Guid            Id,
         string          Title,
+        string?         ParsedTitle,
         string?         Link,
+        FeedItemStatus  Status,
+        string          Reason,
         int?            SubjectId,
+        int?            SubscriptionFixedSubjectId,
         string?         MediaType,
         decimal?        Episode,
+        int             Version,
+        string?         Language,
+        string?         Resolution,
         DateTimeOffset? PublishedAtUtc,
         string          StableId,
         Guid?           SubscriptionProxyId,

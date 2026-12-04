@@ -1,13 +1,18 @@
 @page "/"
-@using System.Globalization
+@using Banned.AniParser
+@using Banned.AniParser.Models.Enums
+@using Banori.Components.Pages.Settings
 @using Banori.Components.Shared
 @using Banori.Features.Dashboard
 @using Banori.Features.FeedItems
 @using Banori.Features.Subscriptions
+@using System.Globalization
 @rendermode InteractiveServer
 @attribute [Authorize]
-@inject DashboardQueries DashboardService
-@inject FeedItemQueries  FeedItemQueries
+@inject DashboardQueries  DashboardService
+@inject FeedItemQueries   FeedItemQueries
+@inject FeedItemEvaluator FeedItemEvaluator
+@inject AniParser         AniParser
 
 @* 总览页：下载登记浮层在 DownloadIntakeActions 组件内，页面展示反馈提示与仪表盘快照。 *@
 
@@ -64,7 +69,7 @@
 					<span class="small text-body-secondary">@(_showAttentionItems ? "收起" : "查看")</span>
 				</div>
 				<p class="display-6 mb-1">@(_snapshot?.NeedsAttentionItems ?? 0)</p>
-				<p class="text-body-secondary mb-0">无法解析、关联失败或多集合集</p>
+				<p class="text-body-secondary mb-0">无法解析、关联失败或缺少集数</p>
 			</div>
 		</button>
 	</div>
@@ -86,7 +91,16 @@
 				}
 			</div>
 			<div class="d-flex align-items-center gap-2">
-				<button type="button" class="btn btn-sm btn-outline-secondary" disabled="@_loadingAttentionItems"
+				@if (_attentionItems is { Count: > 0 })
+				{
+					<button type="button" class="btn btn-sm btn-outline-primary"
+					        disabled="@(_loadingAttentionItems || _attentionBusy)"
+					        @onclick="ReevaluateAllAsync">
+						@(_reevaluatingAll ? "重新解析中…" : "全部重新解析")
+					</button>
+				}
+				<button type="button" class="btn btn-sm btn-outline-secondary"
+				        disabled="@(_loadingAttentionItems || _attentionBusy)"
 				        @onclick="LoadAttentionItemsAsync">
 					@(_loadingAttentionItems ? "刷新中…" : "刷新")
 				</button>
@@ -94,6 +108,12 @@
 			</div>
 		</div>
 		<div class="card-body">
+			@if (!string.IsNullOrEmpty(_attentionFeedback))
+			{
+				<div class="alert @(_attentionFeedbackWarning ? "alert-warning" : "alert-success") py-2 mb-3" role="status">
+					@_attentionFeedback
+				</div>
+			}
 			@if (_loadingAttentionItems && _attentionItems is null)
 			{
 				<p class="text-body-secondary mb-0">正在加载待处理条目…</p>
@@ -116,13 +136,16 @@
 							<th>条目与订阅</th>
 							<th>待处理原因</th>
 							<th style="width: 9.5rem;">时间</th>
+							<th class="text-end" style="width: 14rem;">操作</th>
 						</tr>
 						</thead>
 						<tbody>
 						@foreach (var item in _attentionItems)
 						{
-							var time = (item.PublishedAtUtc ?? item.FirstSeenAtUtc).ToLocalTime();
-							<tr>
+							var time       = (item.PublishedAtUtc ?? item.FirstSeenAtUtc).ToLocalTime();
+							var isEditing  = _editingItemId == item.Id && _editDraft is not null;
+							var isBusyItem = _busyItemId == item.Id;
+							<tr @key="item.Id">
 								<td>
 									<span class="badge @(item.Status == FeedItemStatus.Failed ? "text-bg-danger" : "text-bg-warning")">
 										@(item.Status == FeedItemStatus.Failed ? "失败" : "待确认")
@@ -145,6 +168,10 @@
 										{
 											<span> · 关联：@item.SubjectName</span>
 										}
+										@if (item.SubjectId is { } sid)
+										{
+											<span>（#@sid）</span>
+										}
 									</div>
 								</td>
 								<td class="small text-break">@item.Reason</td>
@@ -152,7 +179,127 @@
 								    title="@time.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)">
 									@time.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture)
 								</td>
+								<td class="text-end text-nowrap">
+									<button type="button" class="btn btn-sm btn-outline-primary me-1"
+									        disabled="@_attentionBusy"
+									        @onclick="() => ReevaluateItemAsync(item.Id)">
+										@(isBusyItem ? "解析中…" : "重新解析")
+									</button>
+									<button type="button" class="btn btn-sm @(isEditing ? "btn-secondary" : "btn-outline-secondary") me-1"
+									        disabled="@_attentionBusy"
+									        @onclick="() => ToggleEditItem(item)">
+										@(isEditing ? "收起编辑" : "编辑处理")
+									</button>
+									<button type="button" class="btn btn-sm btn-outline-danger"
+									        disabled="@_attentionBusy"
+									        @onclick="() => IgnoreItemAsync(item.Id)">
+										忽略
+									</button>
+								</td>
 							</tr>
+							@if (isEditing && _editDraft is { } draft)
+							{
+								<tr @key="@($"{item.Id:N}-edit")" class="bg-body-tertiary">
+									<td colspan="5" class="p-3">
+										@if (!string.IsNullOrEmpty(_editError))
+										{
+											<div class="alert alert-danger py-2 mb-2 small" role="alert">@_editError</div>
+										}
+										<div class="row g-2 align-items-end">
+											<div class="col-sm-6 col-md-2">
+												<label class="form-label small mb-1" for="edit-subject-@item.Id">Bangumi ID</label>
+												<input id="edit-subject-@item.Id" type="number" min="1"
+												       class="form-control form-control-sm"
+												       placeholder="如 123456"
+												       disabled="@_attentionBusy"
+												       @bind="draft.SubjectId"/>
+											</div>
+											<div class="col-sm-6 col-md-2">
+												<label class="form-label small mb-1" for="edit-type-@item.Id">类型</label>
+												<select id="edit-type-@item.Id" class="form-select form-select-sm"
+												        disabled="@_attentionBusy"
+												        value="@(draft.IsMultipleEpisode ? "multi" : "single")"
+												        @onchange="e => OnMediaTypeChanged(draft, e)">
+													<option value="single">单集</option>
+													<option value="multi">多集合集</option>
+												</select>
+											</div>
+											@if (draft.IsMultipleEpisode)
+											{
+												<div class="col-6 col-md-2">
+													<label class="form-label small mb-1" for="edit-start-@item.Id">起始集数</label>
+													<input id="edit-start-@item.Id" type="number" min="1"
+													       class="form-control form-control-sm"
+													       disabled="@_attentionBusy"
+													       @bind="draft.StartEpisode"/>
+												</div>
+												<div class="col-6 col-md-2">
+													<label class="form-label small mb-1" for="edit-end-@item.Id">结束集数</label>
+													<input id="edit-end-@item.Id" type="number" min="1"
+													       class="form-control form-control-sm"
+													       disabled="@_attentionBusy"
+													       @bind="draft.EndEpisode"/>
+												</div>
+											}
+											else
+											{
+												<div class="col-sm-6 col-md-2">
+													<label class="form-label small mb-1" for="edit-episode-@item.Id">集数</label>
+													<input id="edit-episode-@item.Id" type="number" step="0.5" min="0"
+													       class="form-control form-control-sm"
+													       placeholder="如 1 或 12.5"
+													       disabled="@_attentionBusy"
+													       @bind="draft.Episode"/>
+												</div>
+											}
+											<div class="col-sm-6 col-md-2">
+												<label class="form-label small mb-1" for="edit-group-@item.Id">字幕组</label>
+												<input id="edit-group-@item.Id" type="text"
+												       class="form-control form-control-sm"
+												       placeholder="可选"
+												       disabled="@_attentionBusy"
+												       @bind="draft.Group"/>
+											</div>
+											<div class="col-sm-6 col-md-2">
+												<label class="form-label small mb-1" for="edit-lang-@item.Id">字幕语言</label>
+												<select id="edit-lang-@item.Id" class="form-select form-select-sm"
+												        disabled="@_attentionBusy"
+												        @bind="draft.Language">
+													<option value="">未指定</option>
+													@foreach (var language in SelectionRuleDisplay.LanguageChoices)
+													{
+														<option value="@language">@SelectionRuleDisplay.LanguageText(language)</option>
+													}
+												</select>
+											</div>
+											<div class="col-sm-6 col-md-2">
+												<label class="form-label small mb-1" for="edit-res-@item.Id">分辨率</label>
+												<select id="edit-res-@item.Id" class="form-select form-select-sm"
+												        disabled="@_attentionBusy"
+												        @bind="draft.Resolution">
+													<option value="">自动识别</option>
+													@foreach (var resolution in ResolutionChoices)
+													{
+														<option value="@resolution">@SelectionRuleDisplay.ResolutionText(resolution)</option>
+													}
+												</select>
+											</div>
+										</div>
+										<div class="d-flex justify-content-end gap-2 mt-2">
+											<button type="button" class="btn btn-sm btn-outline-secondary"
+											        disabled="@_attentionBusy"
+											        @onclick="CancelEdit">
+												取消
+											</button>
+											<button type="button" class="btn btn-sm btn-primary"
+											        disabled="@_attentionBusy"
+											        @onclick="() => SaveManualOverrideAsync(item.Id)">
+												@(_savingOverride ? "评估中…" : "保存并重新评估")
+											</button>
+										</div>
+									</td>
+								</tr>
+							}
 						}
 						</tbody>
 					</table>
@@ -167,7 +314,16 @@
 	private DownloadIntakeFeedback?      _intakeFeedback;
 	private bool                         _showAttentionItems;
 	private bool                         _loadingAttentionItems;
+	private bool                         _attentionBusy;
+	private bool                         _reevaluatingAll;
+	private bool                         _savingOverride;
+	private Guid?                        _busyItemId;
+	private Guid?                        _editingItemId;
+	private PendingItemEditDraft?        _editDraft;
+	private string?                      _editError;
 	private string?                      _attentionError;
+	private string?                      _attentionFeedback;
+	private bool                         _attentionFeedbackWarning;
 	private IReadOnlyList<FeedItemView>? _attentionItems;
 
 	protected override async Task OnInitializedAsync()
@@ -189,7 +345,7 @@
 	{
 		if (_showAttentionItems)
 		{
-			_showAttentionItems = false;
+			CloseAttentionItems();
 			return;
 		}
 
@@ -197,7 +353,11 @@
 		await LoadAttentionItemsAsync();
 	}
 
-	private void CloseAttentionItems() => _showAttentionItems = false;
+	private void CloseAttentionItems()
+	{
+		_showAttentionItems = false;
+		CancelEdit();
+	}
 
 	private async Task LoadAttentionItemsAsync()
 	{
@@ -207,6 +367,8 @@
 		{
 			_attentionItems = await FeedItemQueries.ListNeedsAttentionAsync();
 			_snapshot       = await DashboardService.GetSnapshotAsync();
+			if (_editingItemId is { } editingId && !_attentionItems.Any(item => item.Id == editingId))
+				CancelEdit();
 		}
 		catch (Exception exception)
 		{
@@ -218,7 +380,215 @@
 		}
 	}
 
+	private async Task ReevaluateItemAsync(Guid itemId)
+	{
+		_attentionBusy            = true;
+		_busyItemId               = itemId;
+		_attentionFeedback        = null;
+		_attentionFeedbackWarning = false;
+		_editError                = null;
+		try
+		{
+			var result = await FeedItemEvaluator.ReevaluateAsync(itemId);
+			await LoadAttentionItemsAsync();
+			if (result.Status == FeedItemStatus.Accepted)
+			{
+				_attentionFeedback = $"重新解析完成（已通过）：{result.Reason}";
+			}
+			else if (result.Status == FeedItemStatus.Rejected)
+			{
+				_attentionFeedback        = $"重新解析完成，但未通过规则过滤（已标记拒绝）：{result.Reason}";
+				_attentionFeedbackWarning = true;
+			}
+			else
+			{
+				_attentionFeedback        = $"重新解析后仍需确认：{result.Reason}";
+				_attentionFeedbackWarning = true;
+				if (_editingItemId == itemId &&
+				    _attentionItems?.FirstOrDefault(item => item.Id == itemId) is { } updated)
+					_editDraft = BuildEditDraft(updated);
+			}
+		}
+		catch (Exception exception)
+		{
+			_attentionFeedback        = $"重新解析失败：{exception.Message}";
+			_attentionFeedbackWarning = true;
+		}
+		finally
+		{
+			_busyItemId    = null;
+			_attentionBusy = false;
+		}
+	}
+
+	private async Task ReevaluateAllAsync()
+	{
+		_attentionBusy            = true;
+		_reevaluatingAll          = true;
+		_attentionFeedback        = null;
+		_attentionFeedbackWarning = false;
+		try
+		{
+			var result = await FeedItemEvaluator.ReevaluateAllNeedsAttentionAsync();
+			await LoadAttentionItemsAsync();
+			_attentionFeedback        = $"已重新解析 {result.TotalCount} 条：处理完成 {result.ResolvedCount} 条，仍待处理 {result.RemainingCount} 条。";
+			_attentionFeedbackWarning = result.RemainingCount > 0;
+		}
+		catch (Exception exception)
+		{
+			_attentionFeedback        = $"批量重新解析失败：{exception.Message}";
+			_attentionFeedbackWarning = true;
+		}
+		finally
+		{
+			_reevaluatingAll = false;
+			_attentionBusy   = false;
+		}
+	}
+
+	private void ToggleEditItem(FeedItemView item)
+	{
+		if (_editingItemId == item.Id)
+		{
+			CancelEdit();
+			return;
+		}
+
+		_editingItemId = item.Id;
+		_editDraft     = BuildEditDraft(item);
+		_editError     = null;
+	}
+
+	private void CancelEdit()
+	{
+		_editingItemId = null;
+		_editDraft     = null;
+		_editError     = null;
+	}
+
+	private PendingItemEditDraft BuildEditDraft(FeedItemView item)
+	{
+		// 历史条目可能从未被新版 AniParser 解析成功过：打开编辑表单时即时尝试解析一次，自动回填可识别字段。
+		var liveParsed = AniParser.Parse(item.Title);
+		var isMultiple = string.Equals(item.MediaType, "MultipleEpisode", StringComparison.Ordinal) ||
+		                 liveParsed?.MediaType == EnumMediaType.MultipleEpisode;
+		var language = Enum.TryParse<EnumLanguage>(item.Language, true, out var storedLang) &&
+		               storedLang != EnumLanguage.None
+			? storedLang
+			: liveParsed?.Language is { } parsedLang && parsedLang != EnumLanguage.None
+				? parsedLang
+				: (EnumLanguage?)null;
+
+		var resolution = Enum.TryParse<EnumResolution>(item.Resolution, true, out var storedRes) &&
+		                 storedRes != EnumResolution.Unknown
+			? storedRes
+			: liveParsed?.Resolution is { } parsedRes && parsedRes != EnumResolution.Unknown
+				? parsedRes
+				: (EnumResolution?)null;
+
+		return new PendingItemEditDraft
+		{
+			SubjectId         = item.SubjectId,
+			IsMultipleEpisode = isMultiple,
+			Episode           = item.Episode      ?? liveParsed?.Episode,
+			StartEpisode      = item.StartEpisode ?? liveParsed?.StartEpisode,
+			EndEpisode        = item.EndEpisode   ?? liveParsed?.EndEpisode,
+			Group             = string.IsNullOrWhiteSpace(item.Group) ? liveParsed?.Group : item.Group,
+			Language          = language,
+			Resolution        = resolution
+		};
+	}
+
+	private async Task SaveManualOverrideAsync(Guid itemId)
+	{
+		if (_editDraft is not { } draft) return;
+
+		_attentionBusy            = true;
+		_savingOverride           = true;
+		_editError                = null;
+		_attentionFeedback        = null;
+		_attentionFeedbackWarning = false;
+		try
+		{
+			var manual = new FeedItemManualOverride(draft.SubjectId, draft.IsMultipleEpisode, draft.Episode,
+			                                        draft.StartEpisode, draft.EndEpisode, draft.Group, draft.Language,
+			                                        draft.Resolution);
+			var result = await FeedItemEvaluator.ApplyManualOverrideAndReevaluateAsync(itemId, manual);
+			await LoadAttentionItemsAsync();
+			if (result.Status == FeedItemStatus.Accepted)
+			{
+				CancelEdit();
+				_attentionFeedback = $"已保存并完成评估（已通过）：{result.Reason}";
+			}
+			else if (result.Status == FeedItemStatus.Rejected)
+			{
+				CancelEdit();
+				_attentionFeedback        = $"已重新评估，但未通过规则过滤（已标记拒绝）：{result.Reason}";
+				_attentionFeedbackWarning = true;
+			}
+			else
+			{
+				_attentionFeedback        = $"评估后仍需确认：{result.Reason}";
+				_attentionFeedbackWarning = true;
+			}
+		}
+		catch (ArgumentException exception)
+		{
+			_editError = exception.Message;
+		}
+		catch (Exception exception)
+		{
+			_editError = $"保存并评估失败：{exception.Message}";
+		}
+		finally
+		{
+			_savingOverride = false;
+			_attentionBusy  = false;
+		}
+	}
+
+	private async Task IgnoreItemAsync(Guid itemId)
+	{
+		_attentionBusy            = true;
+		_attentionFeedback        = null;
+		_attentionFeedbackWarning = false;
+		try
+		{
+			await FeedItemEvaluator.IgnoreAsync(itemId);
+			if (_editingItemId == itemId) CancelEdit();
+			await LoadAttentionItemsAsync();
+			_attentionFeedback = "已忽略该条目。";
+		}
+		catch (Exception exception)
+		{
+			_attentionFeedback        = $"忽略条目失败：{exception.Message}";
+			_attentionFeedbackWarning = true;
+		}
+		finally
+		{
+			_attentionBusy = false;
+		}
+	}
+
+	private static readonly EnumResolution[] ResolutionChoices =
+		Enum.GetValues<EnumResolution>().Where(resolution => resolution != EnumResolution.Unknown).ToArray();
+
+	private static void OnMediaTypeChanged(PendingItemEditDraft draft, ChangeEventArgs e) =>
+		draft.IsMultipleEpisode = string.Equals(e.Value?.ToString(), "multi", StringComparison.Ordinal);
+
 	private static bool IsHttpUrl(string? value) =>
 		Uri.TryCreate(value, UriKind.Absolute, out var uri) &&
 		uri.Scheme is "http" or "https";
+
+	private sealed class PendingItemEditDraft
+	{
+		public int?            SubjectId         { get; set; }
+		public bool            IsMultipleEpisode { get; set; }
+		public decimal?        Episode           { get; set; }
+		public int?            StartEpisode      { get; set; }
+		public int?            EndEpisode        { get; set; }
+		public string?         Group             { get; set; }
+		public EnumLanguage?   Language          { get; set; }
+		public EnumResolution? Resolution        { get; set; }
+	}
 }

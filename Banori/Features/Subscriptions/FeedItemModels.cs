@@ -1,3 +1,4 @@
+using Banned.AniParser.Models.Enums;
 using Banori.Core.Rules;
 
 namespace Banori.Features.Subscriptions;
@@ -83,6 +84,8 @@ public sealed record FeedItemView
     public          string?                ParsedTitle      { get; init; }
     public          string?                MediaType        { get; init; }
     public          decimal?               Episode          { get; init; }
+    public          int?                   StartEpisode     { get; init; }
+    public          int?                   EndEpisode       { get; init; }
     public          int                    Version          { get; init; }
     public          string?                Group            { get; init; }
     public          string?                Language         { get; init; }
@@ -97,3 +100,23 @@ public sealed record FeedItemView
     /// <summary>条目在同集择优中的结果；None 表示尚未参与择优（含历史数据）。</summary>
     public SelectionOutcome SelectionOutcome { get; init; }
 }
+
+/// <summary>待处理 RSS 条目的人工补录/修正参数（Bangumi ID、单集/多集、集数或起止集数、字幕组、字幕语言、分辨率）。</summary>
+public sealed record FeedItemManualOverride(
+    int?            SubjectId,
+    bool            IsMultipleEpisode,
+    decimal?        Episode,
+    int?            StartEpisode,
+    int?            EndEpisode,
+    string?         Group,
+    EnumLanguage?   Language,
+    EnumResolution? Resolution = null);
+
+/// <summary>单条重新解析/人工补录后的结果摘要。</summary>
+public sealed record FeedItemReevaluateResult(FeedItemStatus Status, string Reason)
+{
+    public bool Resolved => Status is not (FeedItemStatus.NeedsReview or FeedItemStatus.Failed);
+}
+
+/// <summary>批量重新解析待处理 RSS 条目的汇总结果。</summary>
+public sealed record FeedItemBatchReevaluateResult(int TotalCount, int ResolvedCount, int RemainingCount);

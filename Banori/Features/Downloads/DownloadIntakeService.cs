@@ -99,6 +99,57 @@ public sealed class DownloadIntakeService(
     }
 
     /// <summary>
+    ///     为已评估通过的多集合集订阅条目登记下载任务：下载种子后解析包内逐文件集数并走统一逐集裁决；
+    ///     全部内容集落选时记录终止任务承担同 hash 查重并标记条目为组内落选，同资源已存在或下载器未就绪时跳过。
+    /// </summary>
+    public async Task<Guid?> TryRegisterCollectionFeedItemAsync(Guid itemId, CancellationToken cancellationToken = default)
+    {
+        var settings = await qbittorrentSettings.GetAsync(cancellationToken);
+        if (!settings.Enabled || !settings.IsConfigured) return null;
+
+        FeedItem? item;
+        await using (var db = await dbContextFactory.CreateDbContextAsync(cancellationToken))
+        {
+            item = await db.FeedItems.AsNoTracking()
+                           .Include(value => value.Subject)
+                           .Include(value => value.Subscription)
+                           .SingleOrDefaultAsync(value => value.Id == itemId, cancellationToken);
+            if (item is not { Status: FeedItemStatus.Accepted }                                   ||
+                !string.Equals(item.MediaType, "MultipleEpisode", StringComparison.Ordinal)       ||
+                string.IsNullOrWhiteSpace(item.TorrentUrl)                                        ||
+                item.SubjectId is null)
+                return null;
+
+            if (await db.DownloadTasks.AsNoTracking().AnyAsync(task => task.FeedItemId == itemId, cancellationToken))
+                return null;
+        }
+
+        var (torrentBytes, infoHash) =
+            await DownloadTorrentAsync(item.TorrentUrl!, item.Subscription.ProxyId, cancellationToken);
+
+        using var       coordinationLease = await coordinationGate.EnterAsync(cancellationToken);
+        await using var dbContext         = await dbContextFactory.CreateDbContextAsync(cancellationToken);
+        if (await dbContext.DownloadTasks.AsNoTracking().AnyAsync(task => task.FeedItemId == itemId, cancellationToken) ||
+            await DownloadTaskLookups.FindActiveDuplicateIdAsync(dbContext, infoHash, item.Id, cancellationToken) is not null ||
+            await DownloadTaskLookups.FindCompletedDuplicateIdAsync(dbContext, infoHash, cancellationToken) is not null)
+            return null;
+
+        var (taskId, lossReason) = await CreateTaskCoreWithinContextAsync(dbContext, item, torrentBytes, infoHash,
+                                                                          cancellationToken,
+                                                                          selectionWinnerConfirmed : false,
+                                                                          recordTombstoneOnFullLoss : true);
+        var tracked = await dbContext.FeedItems.SingleOrDefaultAsync(value => value.Id == itemId, cancellationToken);
+        if (tracked is not null)
+        {
+            tracked.SelectionOutcome = taskId is not null ? SelectionOutcome.Winner : SelectionOutcome.RunnerUp;
+            if (lossReason is not null) tracked.Reason = lossReason;
+            await dbContext.SaveChangesAsync(cancellationToken);
+        }
+
+        return taskId;
+    }
+
+    /// <summary>
     ///     一次性上传种子：创建即等待提交，不关联订阅与条目；必须绑定 Bangumi Subject（表单显式 ID 或
     ///     标题映射命中），未绑定拒绝登记并要求补 ID，绑定后命名用 Bangumi 作品名并回填 Subject 参与
     ///     跨路径同集互认。
@@ -1421,6 +1472,16 @@ public sealed class DownloadIntakeService(
                                                          string infoHash, CancellationToken cancellationToken,
                                                          bool selectionWinnerConfirmed = false)
     {
+        var (taskId, _) = await CreateTaskCoreWithinContextAsync(db, item, torrentBytes, infoHash, cancellationToken,
+                                                                 selectionWinnerConfirmed,
+                                                                 recordTombstoneOnFullLoss : false);
+        return taskId!.Value;
+    }
+
+    private async Task<(Guid? TaskId, string? FullLossReason)> CreateTaskCoreWithinContextAsync(
+        ApplicationDbContext db, FeedItem item, byte[] torrentBytes, string infoHash,
+        CancellationToken cancellationToken, bool selectionWinnerConfirmed, bool recordTombstoneOnFullLoss)
+    {
         if (await DownloadTaskLookups.FindActiveDuplicateIdAsync(db, infoHash, item.Id, cancellationToken) is not null)
             throw new InvalidOperationException("该条目或同一资源已有进行中的下载任务。");
 
@@ -1438,9 +1499,9 @@ public sealed class DownloadIntakeService(
         // 来源优先取条目评估时落库的作用域（非 legacy），旧条目才解密订阅地址回退推导；展示标签
         // 仍按解密后的实际 RSS 地址主机判定（mikanani.me → mikan、anibt.net → anibt），
         // 种子内 tracker 不得覆盖。
-        var feedUrl = FeedUrlProtection.TryUnprotectUrl(_feedUrlProtector, item.Subscription.FeedUrlProtected);
+        var feedUrl        = FeedUrlProtection.TryUnprotectUrl(_feedUrlProtector, item.Subscription.FeedUrlProtected);
         var resolvedSource = TorrentSiteSource.FromFeedUrl(feedUrl);
-        var sourceScope = SourceScopes.Normalize(item.SourceScope);
+        var sourceScope    = SourceScopes.Normalize(item.SourceScope);
         if (sourceScope == SourceScopes.Legacy) sourceScope = SourceScopes.FromFeedUrl(feedUrl);
         var ingredients  = ResolveFeedItemNamingIngredients(item, resolvedSource);
         var config       = await ruleProvider.GetAsync(cancellationToken);
@@ -1497,7 +1558,22 @@ public sealed class DownloadIntakeService(
                                                     selectionWinnerConfirmed, cancellationToken);
         ApplyLosingSelections(task, verdicts);
         if (AllContentLost(task, verdicts))
-            throw new InvalidOperationException(ComposeLossReason(verdicts));
+        {
+            var reason = ComposeLossReason(verdicts);
+            if (!recordTombstoneOnFullLoss) throw new InvalidOperationException(reason);
+
+            task.Status           = DownloadTaskStatus.Replaced;
+            task.ReplacedByTaskId = DominantIncumbentId(verdicts);
+            task.FailedStep       = "择优";
+            task.Error            = "同集候选落选，保留终止记录供查重。";
+            db.DownloadTasks.Add(task);
+            await db.SaveChangesAsync(cancellationToken);
+            changeNotifier?.Notify(task.Id, true);
+            logger.LogInformation("多集合集条目 {ItemId} 全部内容集落选，已登记终止记录 {TaskId}（hash {InfoHash}）。",
+                                  item.Id, task.Id, infoHash);
+            return (null, reason);
+        }
+
         await ApplyWinningEpisodesAsync(db, task, scopes, verdicts, sourceScope, cancellationToken);
         db.DownloadTasks.Add(task);
         try
@@ -1513,7 +1589,7 @@ public sealed class DownloadIntakeService(
 
         logger.LogInformation("已为条目 {ItemId} 创建下载任务 {TaskId}（hash {InfoHash}）。", item.Id, task.Id,
                               infoHash);
-        return task.Id;
+        return (task.Id, null);
     }
 
     /// <summary>

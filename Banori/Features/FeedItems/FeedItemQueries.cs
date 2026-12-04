@@ -54,6 +54,8 @@ public sealed class FeedItemQueries(IDbContextFactory<ApplicationDbContext> dbCo
         ParsedTitle      = item.ParsedTitle,
         MediaType        = item.MediaType,
         Episode          = item.Episode,
+        StartEpisode     = item.StartEpisode,
+        EndEpisode       = item.EndEpisode,
         Version          = item.Version,
         Group            = item.Group,
         Language         = item.Language,

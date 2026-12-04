@@ -1,4 +1,5 @@
 using Banned.AniParser;
+using Banned.AniParser.Models.Enums;
 using Banori.Core.Rules;
 using Banori.Core.Rules.Selection;
 using Banori.Core.Subjects;
@@ -964,6 +965,120 @@ public sealed class SubscriptionRefreshTests
         services.AddScoped<FeedItemQueries>();
         services.AddScoped<DashboardQueries>();
         return services;
+    }
+
+    [Fact]
+    public async Task ReevaluateNeedsAttention_ReparsesCollectionAndResolvesManuallyOrIgnores()
+    {
+        var testDirectory = Directory.CreateTempSubdirectory("Banori.NeedsReview.Tests.");
+        try
+        {
+            var timestamp = new DateTimeOffset(2026, 10, 14, 6, 4, 0, TimeSpan.Zero);
+            var services  = CreateServices(testDirectory, timestamp, () => [], new CountingSubjectLinkResolver(42));
+            await using var provider = services.BuildServiceProvider();
+            await using var scope    = provider.CreateAsyncScope();
+            var             factory  = scope.ServiceProvider.GetRequiredService<IDbContextFactory<ApplicationDbContext>>();
+            await using var db       = await factory.CreateDbContextAsync();
+            await db.Database.EnsureCreatedAsync();
+
+            var subscriptionService = scope.ServiceProvider.GetRequiredService<SubscriptionService>();
+            var subscriptionId = await subscriptionService.SaveAsync(
+                new SaveSubscriptionRequest(null, "mikan", "https://mikanani.me/RSS/MyBangumi?token=secret",
+                                            true, 30, null));
+
+            // 1. 历史遗留的待确认合集条目（旧版 AniParser 解析失败）
+            var collectionItemId = Guid.NewGuid();
+            // 2. 依然无法被 AniParser 解析的怪异标题（走人工补录）
+            var manualItemId = Guid.NewGuid();
+            // 3. 用户决定忽略的待处理条目
+            var ignoredItemId = Guid.NewGuid();
+            db.FeedItems.AddRange(
+                new FeedItem
+                {
+                    Id             = collectionItemId,
+                    SubscriptionId = subscriptionId,
+                    StableId       = "legacy-collection",
+                    Title          = "[绿茶字幕组] 攻壳机动队 The Ghost in the Shell / Koukaku Kidoutai 2026 [01-10][WebRip][1080p][简繁日内封]",
+                    Link           = "https://mikanani.me/Home/Episode/legacy-collection",
+                    TorrentUrl     = "https://mikanani.me/Download/legacy-collection.torrent",
+                    FirstSeenAtUtc = timestamp,
+                    PublishedAtUtc = timestamp,
+                    Status         = FeedItemStatus.NeedsReview,
+                    Reason         = "AniParser 无法识别该标题。",
+                    SourceScope    = "mikan"
+                },
+                new FeedItem
+                {
+                    Id             = manualItemId,
+                    SubscriptionId = subscriptionId,
+                    StableId       = "unparseable-manual",
+                    Title          = "完全无法识别的奇怪发布标题",
+                    Link           = "https://mikanani.me/Home/Episode/unparseable-manual",
+                    TorrentUrl     = "https://mikanani.me/Download/unparseable-manual.torrent",
+                    FirstSeenAtUtc = timestamp.AddMinutes(1),
+                    PublishedAtUtc = timestamp.AddMinutes(1),
+                    Status         = FeedItemStatus.NeedsReview,
+                    Reason         = "AniParser 无法识别该标题。",
+                    SourceScope    = "mikan"
+                },
+                new FeedItem
+                {
+                    Id             = ignoredItemId,
+                    SubscriptionId = subscriptionId,
+                    StableId       = "ignored-item",
+                    Title          = "不需要处理的异常条目",
+                    FirstSeenAtUtc = timestamp.AddMinutes(2),
+                    PublishedAtUtc = timestamp.AddMinutes(2),
+                    Status         = FeedItemStatus.NeedsReview,
+                    Reason         = "AniParser 无法识别该标题。",
+                    SourceScope    = "mikan"
+                });
+            await db.SaveChangesAsync();
+
+            var evaluator = scope.ServiceProvider.GetRequiredService<FeedItemEvaluator>();
+            var queries   = scope.ServiceProvider.GetRequiredService<FeedItemQueries>();
+
+            // 批量重新解析：合集条目被 AniParser 0.7.0 解析并通过评估，自动退出待处理列表。
+            var batch = await evaluator.ReevaluateAllNeedsAttentionAsync();
+            Assert.Multiple(() => Assert.Equal(3, batch.TotalCount),
+                            () => Assert.Equal(1, batch.ResolvedCount),
+                            () => Assert.Equal(2, batch.RemainingCount));
+
+            var afterReparse = await queries.ListAsync();
+            var collection   = afterReparse.Single(item => item.Id == collectionItemId);
+            Assert.Multiple(() => Assert.Equal(FeedItemStatus.Accepted, collection.Status),
+                            () => Assert.Equal("MultipleEpisode", collection.MediaType),
+                            () => Assert.Equal(1, collection.StartEpisode),
+                            () => Assert.Equal(10, collection.EndEpisode),
+                            () => Assert.Equal(42, collection.SubjectId));
+
+            // 人工补录单集核心字段：标题不含分辨率时由表单显式补录 R1080P 通过硬性过滤。
+            var manualResult = await evaluator.ApplyManualOverrideAndReevaluateAsync(
+                manualItemId,
+                new FeedItemManualOverride(42, false, 5m, null, null, "LoliHouse", EnumLanguage.JpSc,
+                                           EnumResolution.R1080P));
+            Assert.True(manualResult.Resolved);
+
+            var manualView = (await queries.ListAsync()).Single(item => item.Id == manualItemId);
+            Assert.Multiple(() => Assert.Equal(FeedItemStatus.Accepted, manualView.Status),
+                            () => Assert.Equal(42, manualView.SubjectId),
+                            () => Assert.Equal(5m, manualView.Episode),
+                            () => Assert.Equal("LoliHouse", manualView.Group),
+                            () => Assert.Equal("JpSc", manualView.Language),
+                            () => Assert.Equal("R1080P", manualView.Resolution));
+
+            // 忽略剩余条目：标记 Rejected 并从待处理列表清零。
+            await evaluator.IgnoreAsync(ignoredItemId);
+            var remaining = await queries.ListNeedsAttentionAsync();
+            Assert.Empty(remaining);
+            var ignoredView = (await queries.ListAsync()).Single(item => item.Id == ignoredItemId);
+            Assert.Multiple(() => Assert.Equal(FeedItemStatus.Rejected, ignoredView.Status),
+                            () => Assert.Equal("已人工忽略。", ignoredView.Reason));
+        }
+        finally
+        {
+            testDirectory.Delete(true);
+        }
     }
 
     private sealed class FakeFeedReader(Func<IReadOnlyList<FeedSourceItem>> itemsFactory) : IFeedSourceReader

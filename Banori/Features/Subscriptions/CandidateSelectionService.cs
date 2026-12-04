@@ -114,6 +114,31 @@ public sealed class CandidateSelectionService(
         return plans;
     }
 
+    /// <summary>
+    ///     为已通过硬性过滤的多集合集条目逐条登记下载任务（包内逐文件集数裁决）。
+    ///     单条失败仅记日志不中断整批，也不改变其他条目的择优结果。
+    /// </summary>
+    public async Task RegisterCollectionItemsAsync(
+        IReadOnlyCollection<Guid> itemIds, CancellationToken cancellationToken = default)
+    {
+        foreach (var itemId in itemIds.Distinct())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                await intakeService.TryRegisterCollectionFeedItemAsync(itemId, cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception exception)
+            {
+                logger.LogWarning(exception, "多集合集条目 {ItemId} 自动登记下载任务失败。", itemId);
+            }
+        }
+    }
+
     /// <summary>计算单组计划并吞掉非取消异常（记日志返回 null）；供批量路径共享。</summary>
     private async Task<GroupSelectionPlan?> TryPlanSingleGroupAsync(
         ApplicationDbContext db, SelectionGroupKey key, SelectionRuleConfig config,

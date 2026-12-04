@@ -82,10 +82,12 @@ public sealed class MikanRefreshService(
             await EvaluatePendingItemsAsync(subscription, CollectSourceSubjectHints(entries), cancellationToken);
 
         // 整批解析完成后按固定批次统一择优：本批全部候选与数据库历史候选一起比较，
-        // RSS 顺序不影响结果；随后为需要新增或升级的优胜登记下载意图。
-        var groupKeys = await CollectGroupKeysAsync(evaluatedIds, cancellationToken);
+        // RSS 顺序不影响结果；随后为需要新增或升级的优胜登记下载意图，并为多集合集走逐集裁决登记。
+        var (groupKeys, collectionIds) = await CollectSelectionTargetsAsync(evaluatedIds, cancellationToken);
         // 刷新批次是自动路径：同一优胜已记录失败或已登记任务时不重试种子登记。
         await selectionService.SelectAndRegisterAsync(groupKeys, cancellationToken : cancellationToken);
+        if (collectionIds.Count > 0)
+            await selectionService.RegisterCollectionItemsAsync(collectionIds, cancellationToken);
 
         if (fetchError is null)
         {
@@ -234,28 +236,32 @@ public sealed class MikanRefreshService(
         return hints;
     }
 
-    /// <summary>收集本批评估成功条目所属的同集分组键，供批量择优使用。</summary>
-    private async Task<List<SelectionGroupKey>> CollectGroupKeysAsync(
+    /// <summary>收集本批评估通过条目的单集同集分组键与多集合集条目 ID。</summary>
+    private async Task<(List<SelectionGroupKey> GroupKeys, List<Guid> CollectionIds)> CollectSelectionTargetsAsync(
         List<Guid> evaluatedIds, CancellationToken cancellationToken)
     {
-        if (evaluatedIds.Count == 0) return [];
+        if (evaluatedIds.Count == 0) return ([], []);
 
         await using var db = await dbContextFactory.CreateDbContextAsync(cancellationToken);
         var items = await db.FeedItems.AsNoTracking()
                             .Where(item => evaluatedIds.Contains(item.Id)            &&
                                            item.Status    == FeedItemStatus.Accepted &&
                                            item.SubjectId != null                    &&
-                                           item.Episode   != null                    &&
                                            item.MediaType != null)
-                            .Select(item => new { item.SubjectId, item.MediaType, item.Episode, item.SourceScope })
+                            .Select(item => new { item.Id, item.SubjectId, item.MediaType, item.Episode, item.SourceScope })
                             .ToListAsync(cancellationToken);
 
-        return items
-              .Where(item => item.MediaType != "MultipleEpisode")
-              .Select(item => new SelectionGroupKey(item.SubjectId!.Value, item.MediaType!, item.Episode!.Value,
-                                                    item.SourceScope))
-              .Distinct()
-              .ToList();
+        var groupKeys = items
+                       .Where(item => item.MediaType != "MultipleEpisode" && item.Episode is not null)
+                       .Select(item => new SelectionGroupKey(item.SubjectId!.Value, item.MediaType!, item.Episode!.Value,
+                                                             item.SourceScope))
+                       .Distinct()
+                       .ToList();
+        var collectionIds = items
+                           .Where(item => item.MediaType == "MultipleEpisode")
+                           .Select(item => item.Id)
+                           .ToList();
+        return (groupKeys, collectionIds);
     }
 
     private async Task MarkItemFailedAsync(Guid itemId, CancellationToken cancellationToken)
