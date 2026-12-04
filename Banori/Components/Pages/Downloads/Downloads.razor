@@ -412,7 +412,8 @@
 								}
 								else
 								{
-									<span class="badge text-bg-info downloads-site-badge">@task.SiteSource</span>
+									<span class="badge site-source-badge downloads-site-badge"
+									      data-site-source="@task.SiteSource.Trim().ToLowerInvariant()">@task.SiteSource</span>
 								}
 							</td>
 							<td class="downloads-status-cell">

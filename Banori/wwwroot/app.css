@@ -83,3 +83,63 @@ h1:focus {
 .correction-input {
     max-width: 36rem;
 }
+
+.site-source-badge {
+    background-color: #e2e8f0;
+    color: #334155;
+}
+
+.site-source-badge[data-site-source="anibt"] {
+    background-color: #f8bbd0;
+    color: #7b133d;
+}
+
+.site-source-badge[data-site-source="byrbt"] {
+    background-color: #bae6fd;
+    color: #0c4a6e;
+}
+
+.site-source-badge[data-site-source="mikan"] {
+    background-color: #fef08a;
+    color: #713f12;
+}
+
+.site-source-badge[data-site-source="u2"] {
+    background-color: #bbf7d0;
+    color: #14532d;
+}
+
+.site-source-badge[data-site-source="tjupt"] {
+    background-color: #fed7aa;
+    color: #7c2d12;
+}
+
+[data-bs-theme="dark"] .site-source-badge {
+    background-color: #334155;
+    color: #e2e8f0;
+}
+
+[data-bs-theme="dark"] .site-source-badge[data-site-source="anibt"] {
+    background-color: #6d1f42;
+    color: #ffd6e7;
+}
+
+[data-bs-theme="dark"] .site-source-badge[data-site-source="byrbt"] {
+    background-color: #164e63;
+    color: #bae6fd;
+}
+
+[data-bs-theme="dark"] .site-source-badge[data-site-source="mikan"] {
+    background-color: #664d03;
+    color: #fef08a;
+}
+
+[data-bs-theme="dark"] .site-source-badge[data-site-source="u2"] {
+    background-color: #14532d;
+    color: #bbf7d0;
+}
+
+[data-bs-theme="dark"] .site-source-badge[data-site-source="tjupt"] {
+    background-color: #7c2d12;
+    color: #fed7aa;
+}

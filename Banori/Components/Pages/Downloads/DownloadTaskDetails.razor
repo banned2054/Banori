@@ -178,7 +178,8 @@
 					}
 					else
 					{
-						<span class="badge text-bg-info">@Task.SiteSource</span>
+						<span class="badge site-source-badge"
+						      data-site-source="@Task.SiteSource.Trim().ToLowerInvariant()">@Task.SiteSource</span>
 					}
 				</div>
 			</div>
