@@ -96,13 +96,26 @@
 }
 
 .downloads-table {
+    --downloads-row-selected-bg: rgba(var(--bs-primary-rgb), 0.14);
+    --downloads-row-selected-hover-bg: rgba(var(--bs-primary-rgb), 0.2);
+    --downloads-row-selected-border: rgba(var(--bs-primary-rgb), 0.28);
+    --downloads-row-selected-accent: var(--bs-primary);
+    --downloads-row-hover-bg: rgba(var(--bs-primary-rgb), 0.05);
     width: 100%;
-    min-width: 75rem;
+    min-width: 72.5rem;
     table-layout: fixed;
 }
 
+[data-bs-theme="dark"] .downloads-table {
+    --downloads-row-selected-bg: rgba(var(--bs-primary-rgb), 0.28);
+    --downloads-row-selected-hover-bg: rgba(var(--bs-primary-rgb), 0.36);
+    --downloads-row-selected-border: rgba(77, 148, 255, 0.35);
+    --downloads-row-selected-accent: #4d94ff;
+    --downloads-row-hover-bg: rgba(var(--bs-primary-rgb), 0.1);
+}
+
 .downloads-page[data-batch-mode="true"] .downloads-table {
-    min-width: 77.25rem;
+    min-width: 74.75rem;
 }
 
 .downloads-table col.downloads-col-select {
@@ -134,7 +147,7 @@
 }
 
 .downloads-table col.downloads-col-progress {
-    width: 8.5rem;
+    width: 6rem;
 }
 
 .downloads-table col.downloads-col-created {
@@ -159,6 +172,24 @@
     vertical-align: middle;
 }
 
+.downloads-table tbody tr.downloads-row:hover > td {
+    --bs-table-bg-state: var(--downloads-row-hover-bg);
+}
+
+.downloads-table tbody tr.downloads-row.is-selected > td {
+    --bs-table-bg-state: var(--downloads-row-selected-bg);
+    border-bottom-color: var(--downloads-row-selected-border);
+}
+
+.downloads-table tbody tr.downloads-row.is-selected:hover > td {
+    --bs-table-bg-state: var(--downloads-row-selected-hover-bg);
+}
+
+.downloads-table tbody tr.downloads-row.is-selected > td:first-child {
+    box-shadow: inset 3px 0 0 var(--downloads-row-selected-accent),
+                inset 0 0 0 9999px var(--bs-table-bg-state);
+}
+
 .downloads-table tbody tr.downloads-spacer > td {
     padding: 0;
     border: 0;
@@ -168,6 +199,11 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+}
+
+.downloads-table thead th:first-child,
+.downloads-table tbody tr.downloads-row > td:first-child {
+    padding-left: 0.65rem;
 }
 
 .downloads-sort-header {
@@ -226,19 +262,41 @@
     font-variant-numeric: tabular-nums;
 }
 
-.downloads-table .downloads-progress-wrap {
+.downloads-table .downloads-progress {
+    position: relative;
+    height: 1.25rem;
+    border: 1px solid var(--bs-border-color);
+    border-radius: 0.25rem;
+    background-color: var(--bs-secondary-bg);
+    overflow: hidden;
+    user-select: none;
+}
+
+.downloads-table .downloads-progress-fill {
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: var(--progress-pct, 0%);
+    background-color: var(--bs-primary);
+    transition: width 0.2s ease;
+}
+
+.downloads-table .downloads-progress-label {
+    position: absolute;
+    inset: 0;
     display: flex;
     align-items: center;
-    gap: 0.45rem;
-}
-
-.downloads-table .downloads-progress-wrap .progress {
-    min-width: 3.5rem;
-}
-
-.downloads-table .downloads-progress-wrap .small {
-    flex: none;
+    justify-content: center;
+    padding: 0 0.25rem;
+    font-size: 0.75rem;
+    font-weight: 600;
+    line-height: 1;
+    color: var(--bs-body-color);
     white-space: nowrap;
+}
+
+.downloads-table .downloads-progress-label.is-filled {
+    color: #fff;
+    clip-path: inset(0 calc(100% - var(--progress-pct, 0%)) 0 0);
 }
 
 .downloads-episode-gapped {

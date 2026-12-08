@@ -350,7 +350,7 @@
 						}
 						@foreach (var task in _vm.Tasks)
 						{
-							<tr @key="task.Id" class="downloads-row @(IsSelected(task.Id) ? "table-active" : null)"
+							<tr @key="task.Id" class="downloads-row @(IsSelected(task.Id) ? "is-selected" : null)"
 							    @onclick="() => SelectTaskAsync(task)"
 							    @oncontextmenu="e => OpenContextMenuAsync(e, task)" @oncontextmenu:preventDefault="@(!_vm.BatchMode)">
 							@if (_vm.BatchMode)
@@ -426,11 +426,17 @@
 							<td class="downloads-progress-cell">
 								@if (task is { ShowsProgress: true, Progress: { } progress })
 								{
-									<div class="downloads-progress-wrap">
-										<div class="progress flex-grow-1" style="height: 6px;">
-											<div class="progress-bar" style="width: @(Math.Clamp(progress * 100, 0, 100).ToString("0.#"))%;"></div>
-										</div>
-										<span class="small text-body-secondary">@task.ProgressCaption@(progress.ToString("0.0%"))</span>
+									var percent       = Math.Clamp(progress * 100, 0, 100);
+									var percentWidth  = $"{percent.ToString("0.#", CultureInfo.InvariantCulture)}%";
+									var progressLabel = progress.ToString("0.0%", CultureInfo.InvariantCulture);
+									var progressTitle = $"{task.ProgressCaption}{progressLabel}";
+									<div class="downloads-progress" role="progressbar"
+									     aria-valuenow="@percent.ToString("0.#", CultureInfo.InvariantCulture)"
+									     aria-valuemin="0" aria-valuemax="100" aria-label="@progressTitle"
+									     style="--progress-pct: @percentWidth;" title="@progressTitle">
+										<div class="downloads-progress-fill"></div>
+										<span class="downloads-progress-label">@progressLabel</span>
+										<span class="downloads-progress-label is-filled" aria-hidden="true">@progressLabel</span>
 									</div>
 								}
 								else
@@ -504,7 +510,6 @@
 							                     OnRetryArchive="RetryArchiveAsync"
 							                     OnRedownload="RedownloadAsync"
 							                     OnReverify="ReverifyAsync"
-							                     OnDelete="@(t => OpenDeletePanelAsync(t))"
 							                     CopyTextAsync="@(text => CopyTextAsync(text))"/>
 						}
 						else
@@ -1107,10 +1112,8 @@
 	private void SyncFilePanelPolling() =>
 		_vm.SetFilePanelActive(_detailsExpanded, _activeTab == DetailTab.Files, _vm.SelectedTaskId, _isPageHidden);
 
-	private bool IsSelected(Guid taskId)
-	{
-		return !_vm.BatchMode && _vm.SelectedTaskId == taskId;
-	}
+	private bool IsSelected(Guid taskId) =>
+		_vm.BatchMode ? _vm.IsSelected(taskId) : _vm.SelectedTaskId == taskId;
 
 	/// <summary>点击列表行：仅选中任务，不改变下面板展开/折叠状态；批量模式不联动。</summary>
 	private async Task SelectTaskAsync(DownloadTaskView task)

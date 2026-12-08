@@ -19,12 +19,12 @@
 				}
 			</div>
 		</div>
-		<div class="d-flex flex-wrap align-items-center gap-1 flex-shrink-0">
-			@TaskActions?.Invoke(Task)
-			<button type="button" class="btn btn-sm btn-outline-danger" disabled="@Busy" @onclick="() => OnDelete.InvokeAsync(Task)">
-				删除
-			</button>
-		</div>
+		@if (TaskActions is not null)
+		{
+			<div class="d-flex flex-wrap align-items-center gap-1 flex-shrink-0">
+				@TaskActions(Task)
+			</div>
+		}
 	</div>
 
 	@if (HasAlert)
@@ -320,9 +320,6 @@
 
 	[Parameter]
 	public EventCallback<Guid> OnReverify { get; set; }
-
-	[Parameter]
-	public EventCallback<DownloadTaskView> OnDelete { get; set; }
 
 	[Parameter]
 	public Func<string, Task<bool>>? CopyTextAsync { get; set; }
