@@ -160,6 +160,7 @@ public sealed partial class DownloadService(
                .GroupBy(snapshot => snapshot.Hash, StringComparer.OrdinalIgnoreCase)
                .ToDictionary(group => group.Key, group => group.First(), StringComparer.OrdinalIgnoreCase);
 
+        var recoveredPendingIds = new List<Guid>();
         foreach (var (taskId, infoHash, nextObservation) in pendingFileTasks)
             try
             {
@@ -169,7 +170,8 @@ public sealed partial class DownloadService(
                     { Category: QbittorrentTorrentCategory.Checking } or { IsMoving: true })
                     continue;
 
-                await downloadFileService!.RecoverPendingUnderGateAsync(session, taskId, cancellationToken);
+                if (await downloadFileService!.RecoverPendingUnderGateAsync(session, taskId, cancellationToken))
+                    recoveredPendingIds.Add(taskId);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -188,10 +190,65 @@ public sealed partial class DownloadService(
         if (pendingFileTasks.Count > 0)
         {
             await using var db = await dbContextFactory.CreateDbContextAsync(cancellationToken);
-            var refreshed = await db.DownloadTasks.AsNoTracking()
+            var refreshed = await db.DownloadTasks.Include(task => task.Files).AsNoTracking()
                                     .Where(task => pendingFileTasks.Select(task => task.Id).Contains(task.Id))
                                     .ToDictionaryAsync(task => task.Id, cancellationToken);
             tasks = tasks.Select(task => refreshed.GetValueOrDefault(task.Id) ?? task).ToList();
+
+            // 旧任务异步迁让到 .replaced/ 确认完成后，自动续推触发本次迁让且仍在 ArchiveReview 的新任务，
+            // 避免多集替换时用户反复手动点击「重新核对归档」。
+            var asideTriggerIds = recoveredPendingIds
+                                 .Select(id => refreshed.GetValueOrDefault(id))
+                                 .OfType<DownloadTask>()
+                                 .SelectMany(DownloadFileService.ExtractAsideTriggerTaskIds)
+                                 .Distinct()
+                                 .ToList();
+            if (asideTriggerIds.Count > 0)
+            {
+                var reviewTargets = await db.DownloadTasks.AsNoTracking()
+                                            .Where(task => asideTriggerIds.Contains(task.Id)               &&
+                                                           task.Status             == DownloadTaskStatus.Completed &&
+                                                           task.ArchiveReview      != null                 &&
+                                                           task.PendingSavePath    == null                 &&
+                                                           task.VerificationIntent == null                 &&
+                                                           task.IsolationState     == DownloadIsolationState.None)
+                                            .ToListAsync(cancellationToken);
+                if (reviewTargets.Count > 0)
+                {
+                    var reviewSnapshots =
+                        (await session.FindTorrentsAsync(reviewTargets.Select(task => task.InfoHash).ToList(),
+                                                         cancellationToken))
+                       .GroupBy(snapshot => snapshot.Hash, StringComparer.OrdinalIgnoreCase)
+                       .ToDictionary(group => group.Key, group => group.First(), StringComparer.OrdinalIgnoreCase);
+                    foreach (var reviewTarget in reviewTargets)
+                    {
+                        if (reviewSnapshots.GetValueOrDefault(reviewTarget.InfoHash) is not
+                            {
+                                IsMoving: false,
+                                Category: not (QbittorrentTorrentCategory.Checking or QbittorrentTorrentCategory.Error)
+                            } rawSnapshot)
+                            continue;
+                        try
+                        {
+                            // 部分选择合集在下载器端总进度可能小于 1，须按计划选中文件核对实际完成度。
+                            var reviewSnapshot = await WithSelectedContentProgressAsync(session, reviewTarget,
+                                                                                        rawSnapshot, cancellationToken);
+                            if (reviewSnapshot.Progress < 1) continue;
+                            await downloadFileService!.ArchiveCompletedUnderGateAsync(session, reviewTarget.Id,
+                                                                                      reviewSnapshot,
+                                                                                      cancellationToken);
+                        }
+                        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                        catch (Exception exception)
+                        {
+                            logger.LogError(exception, "旧任务迁让完成后自动续推归档任务 {TaskId} 失败。", reviewTarget.Id);
+                        }
+                    }
+                }
+            }
         }
 
         // 登记期替换与冗余退出只落库，不在登记事务内等待 qB；在全局协调门内清理被替换资源。
@@ -1255,199 +1312,6 @@ public sealed partial class DownloadService(
         }
 
         return [.. affectedIds];
-    }
-
-    /// <summary>
-    ///     完成收尾的逐集现任切换：选中正片按文件级集数（人工覆盖 &gt; 修正解析；唯一正片解析不出
-    ///     集数时回退任务级集数）逐集登记为可播放版本，原先指向旧文件的关系保留为承接来源，
-    ///     供删除回退；本任务此前登记的待完成优胜一并清空。
-    /// </summary>
-    private async Task SwitchEpisodeIncumbentsAsync(
-        ApplicationDbContext db, DownloadTask task, CancellationToken cancellationToken)
-    {
-        if (task.SubjectId is not { } subjectId) return;
-        var sourceScope = SourceScopes.FromSiteSource(task.SiteSource);
-        var taskFiles = await db.DownloadTaskFiles.AsNoTracking()
-                                .Where(file => file.DownloadTaskId == task.Id)
-                                .ToListAsync(cancellationToken);
-        var videos = taskFiles.Where(file => file is { Kind: DownloadFileKind.Anime, IsSelectedForDownload: true })
-                              .ToList();
-        if (videos.Count == 0 && task.Episode is not null)
-        {
-            // 文件全部不可解析（无内容分类）的单文件任务：任务级集数身份承载唯一文件。
-            var selected = taskFiles.Where(file => file.IsSelectedForDownload).ToList();
-            if (selected.Count == 1 &&
-                DownloadTaskLookups.CanUseTaskEpisodeFallback(aniParser, selected[0])) videos = selected;
-        }
-
-        if (videos.Count == 0) return;
-
-        var byEpisode = new Dictionary<decimal, DownloadTaskFile>();
-        foreach (var video in videos)
-        {
-            var episode = episodeResolver.EpisodeOf(task, video) ??
-                          (task.Episode is { } taskEpisode &&
-                           DownloadTaskLookups.IsSingleEpisodeCarrier(aniParser, task, video, taskEpisode, taskFiles)
-                              ? taskEpisode
-                              : null);
-            if (episode is not { } key || !byEpisode.TryAdd(key, video)) continue;
-        }
-
-        if (byEpisode.Count == 0) return;
-
-        var fileIds = videos.Select(file => file.Id).ToHashSet();
-        var rows = await db.EpisodeVersions
-                           .Where(row => row.SubjectId == subjectId)
-                           .ToListAsync(cancellationToken);
-        var incumbentFileIds = rows.Where(row => row.IncumbentVideoFileId is not null)
-                                   .Select(row => row.IncumbentVideoFileId!.Value)
-                                   .ToList();
-        var incumbentOwners = incumbentFileIds.Count == 0
-            ? []
-            : await db.DownloadTasks.Include(owner => owner.Files)
-                      .Where(owner => owner.Files.Any(file => incumbentFileIds.Contains(file.Id)))
-                      .ToListAsync(cancellationToken);
-        var incumbentGuards =
-            new Dictionary<Guid, (int Version, DownloadTaskStatus Status, Guid? ReplacedByTaskId,
-                string? Group, EnumLanguage? Language)>();
-        foreach (var row in rows.Where(row => row.SourceScope          == sourceScope &&
-                                              row.IncumbentVideoFileId is not null))
-        {
-            var fileId = row.IncumbentVideoFileId!.Value;
-            var owner  = incumbentOwners.FirstOrDefault(candidate => candidate.Files.Any(file => file.Id == fileId));
-            var file   = owner?.Files.FirstOrDefault(candidate => candidate.Id == fileId);
-            if (owner is null || file is null) continue;
-            var (group, language) = ParseGroupAndLanguage(aniParser, file.OriginalRelativePath,
-                                                          owner.NamingSnapshot);
-            incumbentGuards[fileId] = (DownloadTaskLookups.EpisodeFileVersion(aniParser, owner, file, row.Episode),
-                                       owner.Status, owner.ReplacedByTaskId, group, language);
-        }
-
-        var retiredOwnerIds = new List<Guid>();
-        foreach (var (episode, video) in byEpisode)
-        {
-            var row = rows.FirstOrDefault(item => item.Episode == episode && item.SourceScope == sourceScope);
-            var switchOwnRow = true;
-            if (row is null)
-            {
-                row = new EpisodeVersion { SubjectId = subjectId, Episode = episode, SourceScope = sourceScope };
-                db.EpisodeVersions.Add(row);
-                rows.Add(row);
-            }
-            else if (row.IncumbentVideoFileId is { } incumbent &&
-                     (row.PendingVideoFileId is not { } pending || !fileIds.Contains(pending)))
-            {
-                // 本任务不是登记在案的待完成优胜（未在对决中胜出，或属于不互相竞争的来源）。
-                // 例外沿用条目链完成期替换的版本守卫（判定集中在 DownloadTaskLookups，与登记期
-                // 同一实现）：现任所属任务已完成且版本不高于本集正片文件时仍允许切换——覆盖两个订阅
-                // 条目任务先后完成、登记时互相豁免的场景。字幕组与语言都可比时只在同分区内切换。
-                var (group, language) = ParseGroupAndLanguage(aniParser, video.OriginalRelativePath,
-                                                              task.NamingSnapshot);
-                if (!incumbentGuards.TryGetValue(incumbent, out var guard) ||
-                    !DownloadTaskLookups.IsTakeoverEligibleIncumbent(guard.Status, guard.ReplacedByTaskId,
-                                                                     guard.Version,
-                                                                     DownloadTaskLookups.EpisodeFileVersion(aniParser,
-                                                                         task, video, episode, taskFiles),
-                                                                     guard.Group, guard.Language,
-                                                                     group, language))
-                    switchOwnRow = false;
-            }
-
-            if (switchOwnRow)
-            {
-                if (row.IncumbentVideoFileId is { } previousIncumbent && previousIncumbent != video.Id)
-                {
-                    row.SupersededVideoFileId = previousIncumbent;
-                    var previousOwner = incumbentOwners.FirstOrDefault(owner =>
-                                                                           owner.Files.Any(file => file.Id ==
-                                                                               previousIncumbent));
-                    if (previousOwner is not null) retiredOwnerIds.Add(previousOwner.Id);
-                }
-
-                row.IncumbentVideoFileId = video.Id;
-                if (row.PendingVideoFileId is { } ownPending && fileIds.Contains(ownPending))
-                    row.PendingVideoFileId = null;
-                row.UpdatedAtUtc = timeProvider.GetUtcNow();
-            }
-
-            // 跨来源顶替切换：只切换登记期明确挂了本任务 PendingVideoFileId 的异源旧版行，
-            // 未挂 Pending 的同组同语言同版本跨源共存行保持不动。
-            foreach (var crossRow in rows.Where(item => item.Episode            == episode    &&
-                                                        item.SourceScope        != sourceScope &&
-                                                        item.PendingVideoFileId is { } pendingId &&
-                                                        fileIds.Contains(pendingId)))
-            {
-                if (crossRow.IncumbentVideoFileId is { } previousCross && previousCross != video.Id)
-                {
-                    crossRow.SupersededVideoFileId = previousCross;
-                    var previousOwner = incumbentOwners.FirstOrDefault(owner =>
-                                                                           owner.Files.Any(file => file.Id ==
-                                                                               previousCross));
-                    if (previousOwner is not null) retiredOwnerIds.Add(previousOwner.Id);
-                }
-
-                crossRow.IncumbentVideoFileId = video.Id;
-                crossRow.PendingVideoFileId   = null;
-                crossRow.UpdatedAtUtc         = timeProvider.GetUtcNow();
-            }
-        }
-
-        // 冗余退出评估：被顶替的旧现任职责可能就此全部耗尽——已完成旧任务不再豁免（设计
-        // 第四阶段），最后一项职责退出后即翻转为被替换，由对账清理环统一保留内容移除。
-        await TryRetireExhaustedOwnersAsync(db, retiredOwnerIds, task.Id, cancellationToken);
-    }
-
-    /// <summary>
-    ///     完成期版本守卫的字幕组与语言：文件名可解析时取解析结果，解析失败才回退命名要素快照；
-    ///     任一值缺失时由守卫本身按历史版本规则处理，不在此猜测。
-    /// </summary>
-    private static (string? Group, EnumLanguage? Language) ParseGroupAndLanguage(
-        AniParser parser, string path, string? namingIngredients)
-    {
-        var parsed = parser.Parse(DownloadEpisodeResolver.FileName(path));
-        if (parsed is not null) return (parsed.Group, parsed.Language);
-
-        var ingredients = TorrentNamingIngredients.FromJson(namingIngredients);
-        var language = Enum.TryParse(ingredients?.Language, true, out EnumLanguage parsedLanguage)
-            ? parsedLanguage
-            : (EnumLanguage?)null;
-        return (ingredients?.Group, language);
-    }
-
-    /// <summary>
-    ///     冗余退出评估（设计第四阶段）：检查职责是否全部耗尽——登记表不再引用其文件、选中内容
-    ///     均已被其他现任覆盖、无人工固定资源且无未清操作日志（见 HasResidualDuties）。耗尽的
-    ///     旧任务翻转为 Replaced 墓碑，下载器种子由对账清理环统一保留内容移除（deleteFiles=false），
-    ///     完成时间不再构成豁免；多任务分别承接时，最后一项职责退出后在此收敛。调用方负责保存。
-    /// </summary>
-    private async Task TryRetireExhaustedOwnersAsync(
-        ApplicationDbContext db, IEnumerable<Guid> ownerTaskIds, Guid triggerTaskId, CancellationToken ct)
-    {
-        foreach (var ownerId in ownerTaskIds.Where(id => id != triggerTaskId).Distinct())
-        {
-            var owner = await db.DownloadTasks.Include(task => task.Files)
-                                .SingleOrDefaultAsync(task => task.Id == ownerId, ct);
-            if (owner is null || owner.ReplacedByTaskId is not null ||
-                owner.Status is not (DownloadTaskStatus.Completed or DownloadTaskStatus.Downloading
-                                                                  or DownloadTaskStatus.Paused))
-                continue;
-            if (owner.SubjectId is not { } subjectId) continue;
-
-            var sourceScope = SourceScopes.FromSiteSource(owner.SiteSource);
-            var rows        = await db.EpisodeVersions.Where(row => row.SubjectId == subjectId).ToListAsync(ct);
-            if (DownloadTaskLookups.HasResidualDuties(aniParser, owner, owner.Files.ToList(), rows,
-                                                      episodeResolver.EpisodeOf, sourceScope))
-                continue;
-
-            owner.Status           = DownloadTaskStatus.Replaced;
-            owner.ReplacedByTaskId = triggerTaskId;
-            owner.FailedStep       = null;
-            owner.Error            = null;
-            var trigger = await db.DownloadTasks.SingleOrDefaultAsync(task => task.Id == triggerTaskId, ct);
-            trigger?.ReplacesTaskId ??= owner.Id;
-            logger.LogInformation("任务 {TaskId} 的全部职责已被承接（触发方 {TriggerTaskId}），翻转为被替换，等待冗余清理移除种子。",
-                                  owner.Id, triggerTaskId);
-        }
     }
 
 
@@ -3234,11 +3098,33 @@ public sealed partial class DownloadService(
                                           .Where(row => row.SubjectId          == verificationSubjectId &&
                                                         row.PendingVideoFileId != null)
                                           .ToListAsync(ct);
+                var candidateRows = pendingRows
+                                   .Where(row => verifiedFileIds.Contains(row.PendingVideoFileId!.Value))
+                                   .ToList();
+                var candidateIncumbentIds = candidateRows
+                                           .Where(row => row.IncumbentVideoFileId is not null)
+                                           .Select(row => row.IncumbentVideoFileId!.Value)
+                                           .ToHashSet();
+                var candidateIncumbentOwners = candidateIncumbentIds.Count == 0
+                    ? []
+                    : await db.DownloadTasks.Include(value => value.Files).AsNoTracking()
+                              .Where(value => value.Files.Any(file => candidateIncumbentIds.Contains(file.Id)))
+                              .ToListAsync(ct);
                 var previousIncumbents = new List<Guid>();
-                foreach (var row in pendingRows.Where(row => verifiedFileIds.Contains(row.PendingVideoFileId!.Value)))
+                foreach (var row in candidateRows)
                 {
                     if (row.IncumbentVideoFileId is { } previous && previous != row.PendingVideoFileId)
                     {
+                        var previousOwner = candidateIncumbentOwners.FirstOrDefault(candidate =>
+                                                                                        candidate.Files.Any(file =>
+                                                                                            file.Id == previous));
+                        var previousVideo = previousOwner?.Files.FirstOrDefault(file => file.Id == previous);
+                        // 若旧现任该集还带着未被本任务复用校验确认的外挂字幕，不得在完成归档前提前切换现任并
+                        // 退役旧任务：否则旧种会被清理删除，完成归档时无法将旧字幕迁让到 .replaced/ 而撞路径死锁。
+                        if (previousOwner is not null && previousVideo is not null &&
+                            HasUnverifiedAssociatedSubtitles(tracked, previousOwner, previousVideo, row.Episode))
+                            continue;
+
                         row.SupersededVideoFileId = previous;
                         previousIncumbents.Add(previous);
                     }
@@ -3249,12 +3135,15 @@ public sealed partial class DownloadService(
                 }
 
                 if (previousIncumbents.Count > 0)
-                    retiredOwnerIds = await db.DownloadTaskFiles
-                                              .Where(file => previousIncumbents.Contains(file.Id))
-                                              .Select(file => file.DownloadTaskId)
-                                              .Distinct()
-                                              .ToListAsync(ct);
-                await TryRetireExhaustedOwnersAsync(db, retiredOwnerIds, task.Id, ct);
+                {
+                    var candidateOwnerIds = await db.DownloadTaskFiles
+                                                    .Where(file => previousIncumbents.Contains(file.Id))
+                                                    .Select(file => file.DownloadTaskId)
+                                                    .Distinct()
+                                                    .ToListAsync(ct);
+                    retiredOwnerIds = await DownloadCompletionSettlement.TryRetireExhaustedOwnersAsync(
+                        db, candidateOwnerIds, task.Id, aniParser, episodeResolver, logger, ct);
+                }
             }
 
             // 校验成功：本轮根成为可信布局；逐文件路径只发布已证实的文件，未完成文件仍指向旧成片。
@@ -4447,24 +4336,49 @@ public sealed partial class DownloadService(
         trackedTask.FailedStep      = null;
         trackedTask.Error           = null;
 
-        // 登记期替换对象的兜底收敛（常规翻转见 ApplyWinningEpisodesAsync 与 TryRetireExhaustedOwnersAsync）：
-        // 职责耗尽才翻转，不再按完成状态无条件顶替；远端清理由对账清理环统一保留内容移除，此处不直接删种。
-        if (trackedTask.ReplacesTaskId is { } arbitrationTargetId)
-            await TryRetireExhaustedOwnersAsync(completionDb, [arbitrationTargetId], taskId, cancellationToken);
-
-        // 逐集切换现任：本任务的选中正片按文件级集数独立登记为该集可播放版本，并清掉自己此前
-        // 登记的待完成优胜。已完成旧任务不再整任务翻 Replaced——旧合集可能仍有其他现任集，
-        // 任务级替换字段自此只保留登记期摘要，现任关系以每集登记表为准。
-        await SwitchEpisodeIncumbentsAsync(completionDb, trackedTask, cancellationToken);
+        IReadOnlyCollection<Guid> completedAffected;
+        if (trackedTask.ArchiveReview is null)
+        {
+            // 归档已确认落位后才切换逐集现任并评估旧任务退役；归档待核对期间保留旧现任与
+            // 待完成优胜登记，避免旧任务提前翻转 Replaced 被清理删种，导致重核时无法迁让而死锁。
+            var retiredOwnerIds = await DownloadCompletionSettlement.SettleAsync(completionDb, trackedTask, aniParser,
+                                                                                 episodeResolver, timeProvider, logger,
+                                                                                 cancellationToken);
+            completedAffected = [taskId, .. retiredOwnerIds];
+        }
+        else
+        {
+            completedAffected = [taskId];
+        }
 
         await completionDb.SaveChangesAsync(cancellationToken);
-        IReadOnlyCollection<Guid> completedAffected = trackedTask.ReplacesTaskId is { } targetId
-            ? [taskId, targetId]
-            : [taskId];
         changeNotifier?.Notify(completedAffected, true);
         logger.LogInformation("下载任务 {TaskId} 已完成并改名为 {TargetName}。", taskId, targetName);
     }
 
+
+    private bool HasUnverifiedAssociatedSubtitles(
+        DownloadTask challenger, DownloadTask owner, DownloadTaskFile video, decimal episode)
+    {
+        var associatedIds = DownloadFileService.UniquelyAssociatedSubtitles(owner, video)
+                                               .Select(subtitle => subtitle.Id)
+                                               .ToHashSet();
+        foreach (var subtitle in owner.Files.Where(file => file is
+                                                           {
+                                                               Kind                 : DownloadFileKind.Subtitle,
+                                                               IsSelectedForDownload: true
+                                                           }))
+        {
+            if (!associatedIds.Contains(subtitle.Id) &&
+                episodeResolver.EpisodeOf(owner, subtitle) != episode)
+                continue;
+            var occupied = DownloadRoundLayout.PublishedAbsolute(owner, subtitle);
+            if (!DownloadFileService.HasVerifiedReuseEvidence(challenger, occupied, subtitle.Size))
+                return true;
+        }
+
+        return false;
+    }
 
     /// <summary>保存路径归一化分隔符后精确比较：大小写必须一致，避免在大小写敏感的 Linux 文件系统上把不同目录判成同一目录。</summary>
     private static bool MatchesIsolationPath(string snapshotPath, string taskPath) =>

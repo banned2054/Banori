@@ -657,6 +657,72 @@ public sealed partial class DownloadVerificationTests
         Assert.Equal(await FirstAnimeFileIdAsync(harness, newId), await IncumbentVideoFileIdAsync(harness, newId));
     }
 
+    [Fact]
+    public async Task ReuseVerification_IncumbentWithUnverifiedSidecarSubtitle_DefersRetirementUntilCompletion()
+    {
+        using var harness = await VerificationHarness.CreateAsync();
+        await harness.SaveSelectionRulesAsync(NekoRules());
+
+        // 旧单集包含正片（1024）与外挂字幕（256），均归档在正式目录。
+        var oldBytes = CreateMultiFileTorrent(
+            ("【喵萌奶茶屋】★07月新番★[与你相恋到生命尽头][01][1080p][繁日双语].mp4", 1024),
+            ("【喵萌奶茶屋】★07月新番★[与你相恋到生命尽头][01][1080p][繁日双语].chs.ass", 256));
+        var oldId = await harness.CreateUploadAsync(oldBytes);
+        await harness.ReconcileAsync();
+        CompleteTorrent(harness, (await harness.GetTaskAsync(oldId)).InfoHash);
+        await harness.ReconcileAsync();
+        var old = await harness.GetTaskAsync(oldId);
+        Assert.Equal(DownloadTaskStatus.Completed, old.Status);
+
+        // 新两集合集：E01 正片同大小可复用（1024），但 E01 字幕大小不同（512）且 E02 尚未下载。
+        var batchBytes = CreateMultiFileTorrent(
+            ("【喵萌奶茶屋】★07月新番★[与你相恋到生命尽头][01][1080p][简日双语].mp4", 1024),
+            ("【喵萌奶茶屋】★07月新番★[与你相恋到生命尽头][01][1080p][简日双语].chs.ass", 512),
+            ("【喵萌奶茶屋】★07月新番★[与你相恋到生命尽头][02][1080p][简日双语].mp4", 2048));
+        var newId    = await harness.CreateUploadAsync(batchBytes);
+        var incoming = await harness.GetTaskAsync(newId);
+
+        harness.Store.RecheckBehavior = FakeRecheckBehavior.EnterChecking;
+        for (var i = 0; i < 3; i++) await harness.ReconcileAsync();
+
+        // 仅 E01 正片通过复用校验（进度 1），E01 字幕与 E02 仍在下载（进度 0）。
+        harness.Store.FileIdentities[incoming.InfoHash] = harness.Store.FileIdentities[incoming.InfoHash]
+                                                                 .Select(file => file.Index == 0
+                                                                             ? file with { Progress = 1 }
+                                                                             : file with { Progress = 0 })
+                                                                 .ToList();
+        harness.Store.FinishRecheck(incoming.InfoHash);
+        await harness.ReconcileAsync();
+
+        // 旧任务带着未复用的外挂字幕：校验通过后不得提前翻 Replaced 或被删种。
+        Assert.Equal(DownloadTaskStatus.Completed, (await harness.GetTaskAsync(oldId)).Status);
+        await harness.ReconcileAsync();
+        Assert.True(harness.Store.Torrents.ContainsKey(old.InfoHash));
+
+        // 合集其余文件完成后归档：旧外挂字幕被迁让到 .replaced/，合集无 ArchiveReview 冲突并退役旧任务。
+        CompleteTorrent(harness, incoming.InfoHash);
+        await harness.ReconcileAsync();
+
+        var completed = await harness.GetTaskAsync(newId);
+        Assert.Equal(DownloadTaskStatus.Completed, completed.Status);
+        Assert.Null(completed.ArchiveReview);
+        Assert.Equal(DownloadTaskStatus.Replaced, (await harness.GetTaskAsync(oldId)).Status);
+        await using var db = await harness.CreateDbContextAsync();
+        var oldSubtitle = await db.DownloadTaskFiles.AsNoTracking()
+                                  .SingleAsync(file => file.DownloadTaskId == oldId &&
+                                                       file.Kind           == DownloadFileKind.Subtitle);
+        Assert.StartsWith(".replaced/", oldSubtitle.CurrentRelativePath, StringComparison.Ordinal);
+    }
+
+    private static byte[] CreateMultiFileTorrent(params (string Name, long Length)[] files)
+    {
+        static string B(string value) => Encoding.UTF8.GetByteCount(value) + ":" + value;
+        var entries = string.Concat(files.Select(item =>
+                                                     $"d6:lengthi{item.Length}e4:pathl{B(item.Name)}ee"));
+        return Encoding.UTF8.GetBytes("d4:infod5:filesl" + entries + "e4:name" + B("Multi File Bundle") +
+                                      "12:piece lengthi16384e6:pieces" + B(new string('0', 20)) + "ee");
+    }
+
     /// <summary>喵萌式发布名：与既有用例完全同形态，确保 AniParser 解析出集数并分类为正片。</summary>
     private static byte[] SingleFileTorrent(string language = "简日双语") =>
         TestTorrentBytes.Create($"【喵萌奶茶屋】★07月新番★[与你相恋到生命尽头][01][1080p][{language}].mp4");

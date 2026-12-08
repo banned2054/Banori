@@ -425,6 +425,343 @@ public sealed partial class DownloadServiceTests
     }
 
     [Fact]
+    public async Task ArchiveReview_DefersRetirementUntilRetryArchiveSucceeds()
+    {
+        using var harness = await CreateHarnessAsync(enableFileArchive : true);
+        await harness.SaveFileNamingTemplateAsync("{title} E{episode}");
+        await harness.SaveSelectionRulesAsync(NekoRules());
+        var (oldTaskId, oldFileId, newTaskId, newFileId) =
+            await CreateCrossGroupReplacementStateAsync(harness);
+
+        var oldTask = await harness.GetTaskAsync(oldTaskId);
+        await using (var db = await harness.CreateDbContextAsync())
+        {
+            var oldFile = await db.DownloadTaskFiles.AsNoTracking().SingleAsync(file => file.Id == oldFileId);
+            SeedExternalOccupant(harness, oldTask.SavePath, oldFile.CurrentRelativePath, oldFile.Size);
+        }
+
+        await harness.ReconcileAsync();
+        CompleteTorrent(harness, (await harness.GetTaskAsync(newTaskId)).InfoHash);
+        await harness.ReconcileAsync();
+
+        // 归档受阻期间：新任务保留在任务专属目录并标记待核对，旧任务不得提前翻转 Replaced 或被删种。
+        var blocked = await harness.GetTaskAsync(newTaskId);
+        Assert.Equal(DownloadTaskStatus.Completed, blocked.Status);
+        Assert.NotNull(DownloadArchiveReview.FromJson(blocked.ArchiveReview));
+        Assert.Equal(DownloadTaskPlacement.TaskRoot("/downloads", newTaskId), blocked.SavePath);
+
+        var incumbentWhileBlocked = await harness.GetTaskAsync(oldTaskId);
+        Assert.Equal(DownloadTaskStatus.Completed, incumbentWhileBlocked.Status);
+        Assert.Null(incumbentWhileBlocked.ReplacedByTaskId);
+
+        var rowWhileBlocked = await FindSourceEpisodeVersionAsync(harness, 12, "mikan");
+        Assert.NotNull(rowWhileBlocked);
+        Assert.Equal(oldFileId, rowWhileBlocked.IncumbentVideoFileId);
+        Assert.Equal(newFileId, rowWhileBlocked.PendingVideoFileId);
+
+        // 额外对账轮次不得清理旧任务的下载器种子，保留其迁让能力。
+        await harness.ReconcileAsync();
+        Assert.True(harness.Store.Torrents.ContainsKey(oldTask.InfoHash));
+
+        // 解除外部交叉引用后点击「重新核对归档」：旧文件迁让到 .replaced/，新任务落位正式目录，再切换现任并退役旧任务。
+        harness.Store.Torrents.Remove(new string('e', 40));
+        await harness.RetryArchiveAsync(newTaskId);
+
+        var archived = await harness.GetTaskAsync(newTaskId);
+        Assert.Null(archived.ArchiveReview);
+        Assert.Equal("/downloads/Media/Anime", archived.SavePath);
+
+        await using (var db = await harness.CreateDbContextAsync())
+        {
+            var oldFile = await db.DownloadTaskFiles.AsNoTracking().SingleAsync(file => file.Id == oldFileId);
+            Assert.StartsWith(".replaced/", oldFile.CurrentRelativePath, StringComparison.Ordinal);
+        }
+
+        var retired = await harness.GetTaskAsync(oldTaskId);
+        Assert.Equal(DownloadTaskStatus.Replaced, retired.Status);
+        Assert.Equal(newTaskId, retired.ReplacedByTaskId);
+
+        var settledRow = await FindSourceEpisodeVersionAsync(harness, 12, "mikan");
+        Assert.NotNull(settledRow);
+        Assert.Equal(newFileId, settledRow.IncumbentVideoFileId);
+        Assert.Null(settledRow.PendingVideoFileId);
+        Assert.Equal(oldFileId, settledRow.SupersededVideoFileId);
+
+        // 下一轮对账按保留内容方式清理已退役旧任务的种子。
+        await harness.ReconcileAsync();
+        Assert.Contains(harness.Store.DeleteCalls,
+                        call => call.Hash == oldTask.InfoHash && !call.DeleteFiles);
+    }
+
+    [Fact]
+    public async Task RetryArchive_MultiOwnerAsyncAside_BatchesMovesAndAutoResumesOnReconcile()
+    {
+        using var harness = await CreateHarnessAsync(enableFileArchive : true);
+        await harness.SaveFileNamingTemplateAsync("{title} E{episode}");
+        await harness.SaveSelectionRulesAsync(NekoRules());
+
+        // 两个旧单集（E11、E12）均已完成并落位正式目录。
+        var oldItem11 = await SeedSelectionItemAsync(harness, "old-11", AniTcTitle(11),
+                                                     "ANi", "Tc", episode : 11);
+        await SetSelectionWinnerAsync(harness, oldItem11, episode : 11);
+        var oldId11   = await harness.CreateDownloadAsync(oldItem11);
+        await harness.ReconcileAsync();
+        CompleteTorrent(harness, (await harness.GetTaskAsync(oldId11)).InfoHash);
+        await harness.ReconcileAsync();
+
+        var oldItem12 = await SeedSelectionItemAsync(harness, "old-12", AniTcTitle(12),
+                                                     "ANi", "Tc", episode : 12);
+        await SetSelectionWinnerAsync(harness, oldItem12, episode : 12);
+        var oldId12   = await harness.CreateDownloadAsync(oldItem12);
+        await harness.ReconcileAsync();
+        CompleteTorrent(harness, (await harness.GetTaskAsync(oldId12)).InfoHash);
+        await harness.ReconcileAsync();
+
+        var old11 = await harness.GetTaskAsync(oldId11);
+        var old12 = await harness.GetTaskAsync(oldId12);
+
+        // 新 2 集合集（不同大小）替换 E11、E12，并在完成时因外部种子交叉引用 E12 进入 ArchiveReview。
+        var batchBytes = CreateBatchTorrent(
+            ("【喵萌奶茶屋】★07月新番★[测试作品][11][1080p][简日双语].mp4", 2048),
+            ("【喵萌奶茶屋】★07月新番★[测试作品][12][1080p][简日双语].mp4", 2048));
+        var batchId = await harness.CreateUploadAsync(batchBytes, "mikan");
+
+        await using (var db = await harness.CreateDbContextAsync())
+        {
+            var oldFile12 = await db.DownloadTaskFiles.AsNoTracking()
+                                    .SingleAsync(file => file.DownloadTaskId == oldId12 &&
+                                                         file.Kind           == DownloadFileKind.Anime);
+            SeedExternalOccupant(harness, old12.SavePath, oldFile12.CurrentRelativePath, oldFile12.Size);
+        }
+
+        await harness.ReconcileAsync();
+        CompleteTorrent(harness, (await harness.GetTaskAsync(batchId)).InfoHash);
+        await harness.ReconcileAsync();
+
+        var blocked = await harness.GetTaskAsync(batchId);
+        Assert.Equal(DownloadTaskStatus.Completed, blocked.Status);
+        Assert.NotNull(DownloadArchiveReview.FromJson(blocked.ArchiveReview));
+        Assert.Equal(DownloadTaskStatus.Completed, (await harness.GetTaskAsync(oldId11)).Status);
+        Assert.Equal(DownloadTaskStatus.Completed, (await harness.GetTaskAsync(oldId12)).Status);
+
+        // 解除外部引用并打开异步改名：点击一次「重新核对归档」应一次性为两个旧单集都下发 .replaced/ 改名。
+        harness.Store.Torrents.Remove(new string('e', 40));
+        harness.Store.DeferRenames = true;
+        await harness.RetryArchiveAsync(batchId);
+
+        Assert.Contains(harness.Store.RenameFileCalls,
+                        call => call.Hash == old11.InfoHash &&
+                                call.NewPath.StartsWith(".replaced/", StringComparison.Ordinal));
+        Assert.Contains(harness.Store.RenameFileCalls,
+                        call => call.Hash == old12.InfoHash &&
+                                call.NewPath.StartsWith(".replaced/", StringComparison.Ordinal));
+
+        // qB 完成异步改名后，后台对账自动确认两个旧任务并续推合集归档，无需用户二次点击。
+        harness.Store.DeferRenames = false;
+        harness.Store.CompleteRenames();
+        await harness.ReconcileAsync();
+
+        var archived = await harness.GetTaskAsync(batchId);
+        Assert.Null(archived.ArchiveReview);
+        Assert.Equal("/downloads/Media/Anime", archived.SavePath);
+        Assert.Equal(DownloadTaskStatus.Replaced, (await harness.GetTaskAsync(oldId11)).Status);
+        Assert.Equal(DownloadTaskStatus.Replaced, (await harness.GetTaskAsync(oldId12)).Status);
+    }
+
+    [Fact]
+    public async Task Complete_FallbackTakeoverWithoutPending_MovesIncumbentAsideAutomatically()
+    {
+        using var harness = await CreateHarnessAsync(enableFileArchive : true);
+        await harness.SaveFileNamingTemplateAsync("{title} E{episode}");
+
+        // 同组同语言 v1 已完成落位；随后 v2 走完成期兜底接管（无 PendingVideoFileId）完成，应自动迁让 v1。
+        var v1ItemId = await SeedSelectionItemAsync(harness, "v1-item", NekoTitle("简日双语"),
+                                                    "喵萌奶茶屋", "JpSc", version : 1);
+        await SetSelectionWinnerAsync(harness, v1ItemId);
+        var v1TaskId = await harness.CreateDownloadAsync(v1ItemId);
+        await harness.ReconcileAsync();
+        CompleteTorrent(harness, (await harness.GetTaskAsync(v1TaskId)).InfoHash);
+        await harness.ReconcileAsync();
+
+        var v2ItemId = await SeedSelectionItemAsync(harness, "v2-item", NekoTitleV2("简日双语"),
+                                                    "喵萌奶茶屋", "JpSc", version : 2, length : 2048);
+        await SetSelectionWinnerAsync(harness, v2ItemId);
+        var v2TaskId = await harness.CreateDownloadAsync(v2ItemId);
+        await using (var db = await harness.CreateDbContextAsync())
+        {
+            var row = await db.EpisodeVersions.SingleAsync(value => value.SubjectId   == 42 &&
+                                                                    value.Episode     == 12 &&
+                                                                    value.SourceScope == "mikan");
+            row.PendingVideoFileId = null;
+            await db.SaveChangesAsync();
+        }
+
+        await harness.ReconcileAsync();
+        CompleteTorrent(harness, (await harness.GetTaskAsync(v2TaskId)).InfoHash);
+        await harness.ReconcileAsync();
+
+        var completed = await harness.GetTaskAsync(v2TaskId);
+        Assert.Equal(DownloadTaskStatus.Completed, completed.Status);
+        Assert.Null(completed.ArchiveReview);
+        Assert.Equal("/downloads/Media/Anime", completed.SavePath);
+        Assert.Equal(DownloadTaskStatus.Replaced, (await harness.GetTaskAsync(v1TaskId)).Status);
+        await using (var db = await harness.CreateDbContextAsync())
+        {
+            var v1File = await db.DownloadTaskFiles.AsNoTracking()
+                                 .SingleAsync(file => file.DownloadTaskId == v1TaskId &&
+                                                      file.Kind           == DownloadFileKind.Anime);
+            Assert.StartsWith(".replaced/", v1File.CurrentRelativePath, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public void HasResidualDuties_PendingRenameToOnly_StillHoldsDuty()
+    {
+        var task = new DownloadTask
+        {
+            Id         = Guid.NewGuid(),
+            InfoHash   = new string('a', 40),
+            SavePath   = "/downloads/Media/Anime",
+            SiteSource = "mikan",
+            Status     = DownloadTaskStatus.Completed
+        };
+        var file = new DownloadTaskFile
+        {
+            Id                    = Guid.NewGuid(),
+            DownloadTaskId        = task.Id,
+            FileIndex             = 0,
+            OriginalRelativePath  = "ep1.mp4",
+            CurrentRelativePath   = "ep1.mp4",
+            Kind                  = DownloadFileKind.Anime,
+            IsSelectedForDownload = false,
+            PendingRenameFrom     = null,
+            PendingRenameTo       = ".replaced/target.mp4"
+        };
+
+        Assert.True(DownloadTaskLookups.HasResidualDuties(new AniParser(), task, [file], [],
+                                                          (_, _) => 1m, "mikan"));
+    }
+
+    [Fact]
+    public async Task RetryArchive_PartialSelectedBatchWithSubOneTorrentProgress_AutoResumesAfterAside()
+    {
+        using var harness = await CreateHarnessAsync(enableFileArchive : true);
+        await harness.SaveFileNamingTemplateAsync("{title} E{episode}");
+        await harness.SaveSelectionRulesAsync(NekoRules());
+
+        // 旧单集（E12）已完成并落位正式目录。
+        var oldItem = await SeedSelectionItemAsync(harness, "old-12-partial", AniTcTitle(12),
+                                                   "ANi", "Tc", episode : 12);
+        await SetSelectionWinnerAsync(harness, oldItem, episode : 12);
+        var oldId = await harness.CreateDownloadAsync(oldItem);
+        await harness.ReconcileAsync();
+        CompleteTorrent(harness, (await harness.GetTaskAsync(oldId)).InfoHash);
+        await harness.ReconcileAsync();
+        var oldTask = await harness.GetTaskAsync(oldId);
+
+        // 新合集包含 E12 正片与一个取消选择的附属文件：选中文件完成 100%，但整包进度仍 < 1。
+        var batchBytes = CreateBatchTorrent(
+            ("【喵萌奶茶屋】★07月新番★[测试作品][12][1080p][简日双语].mp4", 2048),
+            ("NCOP.mp4", 1024));
+        var batchId = await harness.CreateUploadAsync(batchBytes, "mikan");
+
+        await using (var db = await harness.CreateDbContextAsync())
+        {
+            var oldFile = await db.DownloadTaskFiles.AsNoTracking()
+                                  .SingleAsync(file => file.DownloadTaskId == oldId &&
+                                                       file.Kind           == DownloadFileKind.Anime);
+            SeedExternalOccupant(harness, oldTask.SavePath, oldFile.CurrentRelativePath, oldFile.Size);
+            var bonus = await db.DownloadTaskFiles.SingleAsync(file => file.DownloadTaskId == batchId &&
+                                                                       file.OriginalRelativePath.Contains("NCOP"));
+            bonus.IsSelectedForDownload = false;
+            await db.SaveChangesAsync();
+        }
+
+        await harness.ReconcileAsync();
+        await harness.ReconcileAsync();
+        var batchHash = (await harness.GetTaskAsync(batchId)).InfoHash;
+        harness.Store.FileIdentities[batchHash] = harness.Store.FileIdentities[batchHash]
+                                                         .Select(file => file.Path.Contains("NCOP")
+                                                                     ? file with { IsSelectedForDownload = false, Progress = 0 }
+                                                                     : file with { IsSelectedForDownload = true, Progress = 1 })
+                                                         .ToList();
+        harness.Store.Torrents[batchHash] = harness.Store.Torrents[batchHash] with
+        {
+            Category = QbittorrentTorrentCategory.Downloading,
+            Progress = 0.67
+        };
+        await harness.ReconcileAsync();
+        await harness.ReconcileAsync();
+
+        var blocked = await harness.GetTaskAsync(batchId);
+        Assert.Equal(DownloadTaskStatus.Completed, blocked.Status);
+        Assert.NotNull(DownloadArchiveReview.FromJson(blocked.ArchiveReview));
+
+        // 解除外部引用并开启异步改名，点击重核触发旧任务迁让；qB 确认改名后即便整包 Progress < 1 也应自动续推归档。
+        harness.Store.Torrents.Remove(new string('e', 40));
+        harness.Store.DeferRenames = true;
+        await harness.RetryArchiveAsync(batchId);
+
+        harness.Store.DeferRenames = false;
+        harness.Store.CompleteRenames();
+        await harness.ReconcileAsync();
+
+        var archived = await harness.GetTaskAsync(batchId);
+        Assert.Null(archived.ArchiveReview);
+        Assert.Equal("/downloads", archived.SavePath);
+        Assert.Equal(DownloadTaskStatus.Replaced, (await harness.GetTaskAsync(oldId)).Status);
+    }
+
+    [Fact]
+    public async Task Complete_FallbackTakeoverWithOtherTaskPending_MovesIncumbentAsideAutomatically()
+    {
+        using var harness = await CreateHarnessAsync(enableFileArchive : true);
+        await harness.SaveFileNamingTemplateAsync("{title} E{episode}");
+
+        // 同组同语言 v1 已完成落位；随后登记 v2 时登记行挂着第三方任务的 PendingVideoFileId，
+        // v2 完成仍应与结算口径一致地走兜底接管并自动迁让 v1。
+        var v1ItemId = await SeedSelectionItemAsync(harness, "v1-item-other-pending", NekoTitle("简日双语"),
+                                                    "喵萌奶茶屋", "JpSc", version : 1);
+        await SetSelectionWinnerAsync(harness, v1ItemId);
+        var v1TaskId = await harness.CreateDownloadAsync(v1ItemId);
+        await harness.ReconcileAsync();
+        CompleteTorrent(harness, (await harness.GetTaskAsync(v1TaskId)).InfoHash);
+        await harness.ReconcileAsync();
+
+        var v2ItemId = await SeedSelectionItemAsync(harness, "v2-item-other-pending", NekoTitleV2("简日双语"),
+                                                    "喵萌奶茶屋", "JpSc", version : 2, length : 2048);
+        await SetSelectionWinnerAsync(harness, v2ItemId);
+        var v2TaskId = await harness.CreateDownloadAsync(v2ItemId);
+        await using (var db = await harness.CreateDbContextAsync())
+        {
+            var row = await db.EpisodeVersions.SingleAsync(value => value.SubjectId   == 42 &&
+                                                                    value.Episode     == 12 &&
+                                                                    value.SourceScope == "mikan");
+            row.PendingVideoFileId = Guid.NewGuid();
+            await db.SaveChangesAsync();
+        }
+
+        await harness.ReconcileAsync();
+        CompleteTorrent(harness, (await harness.GetTaskAsync(v2TaskId)).InfoHash);
+        await harness.ReconcileAsync();
+
+        var completed = await harness.GetTaskAsync(v2TaskId);
+        Assert.Equal(DownloadTaskStatus.Completed, completed.Status);
+        Assert.Null(completed.ArchiveReview);
+        Assert.Equal("/downloads/Media/Anime", completed.SavePath);
+        Assert.Equal(DownloadTaskStatus.Replaced, (await harness.GetTaskAsync(v1TaskId)).Status);
+    }
+
+    private static byte[] CreateBatchTorrent(params (string Name, long Length)[] files)
+    {
+        static string B(string value) => Encoding.UTF8.GetByteCount(value) + ":" + value;
+        var entries = string.Concat(files.Select(item =>
+                                                     $"d6:lengthi{item.Length}e4:pathl{B(item.Name)}ee"));
+        return Encoding.UTF8.GetBytes("d4:infod5:filesl" + entries + "e4:name" + B("Batch Bundle") +
+                                      "12:piece lengthi16384e6:pieces" + B(new string('0', 20)) + "ee");
+    }
+
+    [Fact]
     public async Task Retry_SubmittedTaskStoppedInFormalRoot_RestoresStagingBeforePreparing()
     {
         using var harness = await CreateHarnessAsync(enableFileArchive : true);

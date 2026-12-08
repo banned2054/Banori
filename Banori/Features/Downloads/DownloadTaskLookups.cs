@@ -123,7 +123,8 @@ internal static class DownloadTaskLookups
             task.IsolationState != DownloadIsolationState.None ||
             task.PendingSavePath is not null                   ||
             task.ArchiveReview is not null                     ||
-            files.Any(file => file.PendingRenameFrom is not null))
+            files.Any(file => file.PendingRenameFrom is not null ||
+                              file.PendingRenameTo is not null))
             return true;
 
         var scopedRows = sourceScope is null

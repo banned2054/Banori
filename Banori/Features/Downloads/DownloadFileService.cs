@@ -64,6 +64,8 @@ public sealed class DownloadFileService(
         new(@"(?<suffix>(?:\.(?:chs|cht|sc|tc|zh|zh-cn|zh-tw|chi|zho|gb|big5|jp|jpn|ja|en|eng|简|繁|简日|繁日|forced|default))+)$",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
 
+    private readonly DownloadEpisodeResolver episodeResolver = new(aniParser, episodeCorrectionPolicy);
+
     /// <summary>时间策略：布局请求确认窗口与有界补发预算；未注册时用 Immediate 保持测试旧行为。</summary>
     private readonly DownloadTimingPolicy timing = timingPolicy ?? DownloadTimingPolicy.Immediate;
 
@@ -220,7 +222,14 @@ public sealed class DownloadFileService(
         if (finalSnapshot.Category is QbittorrentTorrentCategory.Checking or QbittorrentTorrentCategory.Error ||
             finalSnapshot.IsMoving)
             throw new InvalidOperationException("下载器状态发生变化，请等待稳定后重新核对。");
-        await PlanAndExecuteUnderGateAsync(session, taskId, finalSnapshot with { Progress = 1 }, cancellationToken);
+        var executed = await PlanAndExecuteUnderGateAsync(session, taskId, finalSnapshot with { Progress = 1 },
+                                                          cancellationToken);
+        if (!executed)
+        {
+            reconcilePulse?.Pulse();
+            return;
+        }
+
         var after = await ReadTaskAsync(taskId, cancellationToken);
         // 占用解除后归档计划可能只发出移动/改名请求，异步确认前仍留着旧核对原因：
         // 这是待确认而非再次受阻，不能把上一次的占用原因当成当前失败抛出。
@@ -659,7 +668,6 @@ public sealed class DownloadFileService(
         task.ArchiveReview = null;
         await db.SaveChangesAsync(ct);
         changeNotifier?.Notify(task.Id, false);
-
         return executed;
     }
 
@@ -699,17 +707,26 @@ public sealed class DownloadFileService(
         var movesByOwner =
             new List<(DownloadTask Owner,
                 List<(ReplacementAsideEntry Entry, DownloadTaskFile File, string AbsolutePath)> Files)>();
+        var allOwnersReady = true;
         foreach (var ownerTaskId in infoHashByOwner.Keys)
         {
             var ownerSnapshot = (await session.FindTorrentsAsync([infoHashByOwner[ownerTaskId]], ct)).SingleOrDefault();
             if (ownerSnapshot is null) continue;
-            if (ownerSnapshot.IsMoving || ownerSnapshot.Category == QbittorrentTorrentCategory.Checking) return false;
+            if (ownerSnapshot.IsMoving || ownerSnapshot.Category == QbittorrentTorrentCategory.Checking)
+            {
+                allOwnersReady = false;
+                continue;
+            }
 
             // 迁让对象的文件操作必须经 tracked 实体执行；先完成其未确认操作再规划保留位置。
             var owner = await db.DownloadTasks.Include(value => value.Files)
                                 .SingleOrDefaultAsync(value => value.Id == ownerTaskId, ct);
             if (owner is null || owner.Files.Count == 0) continue;
-            if (HasPending(owner) && !await ExecutePendingAsync(db, session, owner, ct)) return false;
+            if (HasPending(owner) && !await ExecutePendingAsync(db, session, owner, ct))
+            {
+                allOwnersReady = false;
+                continue;
+            }
 
             var candidateIndices = asideCandidates.Where(item => item.OwnerId == ownerTaskId)
                                                   .Select(item => item.FileIndex)
@@ -735,6 +752,8 @@ public sealed class DownloadFileService(
                 movesByOwner.Add((owner, filesToMoveAside));
         }
 
+        if (!allOwnersReady) return false;
+
         foreach (var (owner, files) in movesByOwner)
         {
             var asidePaths = files.Select(item => item.AbsolutePath)
@@ -742,10 +761,12 @@ public sealed class DownloadFileService(
             await EnsureAsidePathsUnreferencedAsync(db, session, task, [owner.Id], asidePaths, ct);
         }
 
+        // 多集替换时一次性为所有待迁让旧任务下发改名，避免异步改名下每次只推进一步。
+        var allMoved = true;
         foreach (var (owner, files) in movesByOwner)
         {
             var replacementPaths = owner.Files.ToDictionary(file => file.FileIndex, file => file.CurrentRelativePath);
-            foreach (var (_, file, occupied) in files)
+            foreach (var (_, file, _) in files)
             {
                 var extension = Path.GetExtension(file.CurrentRelativePath);
                 replacementPaths[file.FileIndex] =
@@ -760,11 +781,11 @@ public sealed class DownloadFileService(
             if (!await ExecutePendingAsync(db, session, owner, ct))
             {
                 changeNotifier?.Notify(owner.Id, false);
-                return false;
+                allMoved = false;
             }
         }
 
-        return true;
+        return allMoved;
     }
 
     /// <summary>
@@ -818,7 +839,7 @@ public sealed class DownloadFileService(
     /// <summary>
     ///     校验证据必须仍绑定当前选中文件的实际路径和大小，才能允许共享已完成数据。
     /// </summary>
-    private static bool HasVerifiedReuseEvidence(DownloadTask task, string absolutePath, long occupantSize) =>
+    internal static bool HasVerifiedReuseEvidence(DownloadTask task, string absolutePath, long occupantSize) =>
         task.Files.Any(file => file is { IsSelectedForDownload: true, VerificationOutcome: not null } &&
                                string.Equals(file.VerificationOutcome,
                                              DownloadFileVerificationOutcomes.ReusedVerified,
@@ -828,40 +849,130 @@ public sealed class DownloadFileService(
                                 EqualPath(DownloadRoundLayout.CurrentAbsolute(task, file), absolutePath)) &&
                                file.Size == occupantSize);
 
+    /// <summary>从已完成迁让的旧任务文件路径中提取触发迁让的新任务 Id（格式 .replaced/{ownerId}/{triggerId}-{index}）。</summary>
+    internal static IReadOnlyList<Guid> ExtractAsideTriggerTaskIds(DownloadTask owner)
+    {
+        var prefix = $".replaced/{owner.Id:N}/";
+        var ids    = new HashSet<Guid>();
+        foreach (var file in owner.Files)
+        {
+            var path = file.CurrentRelativePath;
+            if (!path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
+            var rest = path.AsSpan(prefix.Length);
+            var dash = rest.IndexOf('-');
+            if (dash == 32 && Guid.TryParseExact(rest[..dash], "N", out var triggerId))
+                ids.Add(triggerId);
+        }
+
+        return [.. ids];
+    }
+
     /// <summary>
-    ///     本任务完成替换时的迁让与放行对象：每集登记表中本任务来源下本任务为待完成优胜的集，其
-    ///     现任视频文件（现任所属任务须已完成且未被声明替换）；以及被本任务逐集承接取消选择的休眠
-    ///     文件（所属任务任意状态、来源不限——部分承接的合集仍在下载其余集）。
+    ///     本任务完成替换时的迁让与放行对象：每集登记表中本任务为待完成优胜的集、以及同来源下满足
+    ///     完成期兜底接管守卫（IsTakeoverEligibleIncumbent）的集，其现任视频及唯一关联字幕；以及被本任务
+    ///     逐集承接取消选择的休眠文件（所属任务任意状态、来源不限——部分承接的合集仍在下载其余集）。
     /// </summary>
     private async Task<List<ReplacementAsideEntry>> LoadReplacementAsideFilesAsync(
         ApplicationDbContext db, DownloadTask task, CancellationToken ct)
     {
         var result = new List<ReplacementAsideEntry>();
-        var myVideoIds = task.Files.Where(file => file is { Kind: DownloadFileKind.Anime, IsSelectedForDownload: true })
-                             .Select(file => file.Id)
-                             .ToList();
+        var myVideos = task.Files.Where(file => file is { Kind: DownloadFileKind.Anime, IsSelectedForDownload: true })
+                           .ToList();
+        if (myVideos.Count == 0 && task.Episode is not null)
+        {
+            // 与 DownloadCompletionSettlement 同口径：单文件不可解析时回退任务级集数身份。
+            var selected = task.Files.Where(file => file.IsSelectedForDownload).ToList();
+            if (selected.Count == 1 &&
+                DownloadTaskLookups.CanUseTaskEpisodeFallback(aniParser, selected[0])) myVideos = selected;
+        }
+
+        var myVideoIds = myVideos.Select(file => file.Id).ToHashSet();
 
         if (myVideoIds.Count > 0 && task.SubjectId is { } subjectId)
         {
-            // 按本任务登记在案的 PendingVideoFileId 查找待迁让现任（含跨来源升级顶替的旧版行；
-            // 同组同语言同版本跨源共存的任务不会被挂 Pending，互不干扰）。
-            var incumbentFileIds = await db.EpisodeVersions.AsNoTracking()
-                                           .Where(row => row.SubjectId          == subjectId &&
-                                                         row.PendingVideoFileId != null)
-                                           .ToListAsync(ct);
-            var wanted = incumbentFileIds
-                        .Where(row => myVideoIds.Contains(row.PendingVideoFileId!.Value) &&
-                                      row.IncumbentVideoFileId != null)
-                        .Select(row => row.IncumbentVideoFileId!.Value)
-                        .ToList();
+            var rows = await db.EpisodeVersions.AsNoTracking()
+                               .Where(row => row.SubjectId            == subjectId &&
+                                             row.IncumbentVideoFileId != null)
+                               .ToListAsync(ct);
+            var wanted = rows.Where(row => row.PendingVideoFileId is { } pending &&
+                                           myVideoIds.Contains(pending))
+                             .Select(row => row.IncumbentVideoFileId!.Value)
+                             .ToHashSet();
+
+            // 同来源下未挂本任务 Pending 但满足完成期兜底接管守卫的现任（与 DownloadCompletionSettlement 同口径）。
+            var sourceScope = SourceScopes.FromSiteSource(task.SiteSource);
+            var myVideosByEpisode = new Dictionary<decimal, DownloadTaskFile>();
+            foreach (var video in myVideos)
+            {
+                var episode = episodeResolver.EpisodeOf(task, video) ??
+                              (task.Episode is { } taskEpisode &&
+                               DownloadTaskLookups.IsSingleEpisodeCarrier(aniParser, task, video, taskEpisode,
+                                                                          task.Files)
+                                  ? taskEpisode
+                                  : null);
+                if (episode is { } key) myVideosByEpisode.TryAdd(key, video);
+            }
+
+            var fallbackRows = rows.Where(row => row.SourceScope          == sourceScope                                 &&
+                                                 (row.PendingVideoFileId is not { } pending || !myVideoIds.Contains(pending)) &&
+                                                 row.IncumbentVideoFileId is { } incumbent                               &&
+                                                 !myVideoIds.Contains(incumbent)                                         &&
+                                                 !wanted.Contains(incumbent)                                             &&
+                                                 myVideosByEpisode.ContainsKey(row.Episode))
+                                   .ToList();
+            var loadedOwners = new Dictionary<Guid, DownloadTask>();
+            if (fallbackRows.Count > 0)
+            {
+                var fallbackIncumbentIds = fallbackRows.Select(row => row.IncumbentVideoFileId!.Value).ToHashSet();
+                var fallbackOwners = await db.DownloadTasks.Include(value => value.Files).AsNoTracking()
+                                             .Where(owner => owner.Id               != task.Id                      &&
+                                                             owner.Status           == DownloadTaskStatus.Completed &&
+                                                             owner.ReplacedByTaskId == null                         &&
+                                                             owner.Files.Any(file => fallbackIncumbentIds.Contains(file.Id)))
+                                             .ToListAsync(ct);
+                foreach (var fallbackOwner in fallbackOwners) loadedOwners[fallbackOwner.Id] = fallbackOwner;
+                foreach (var row in fallbackRows)
+                {
+                    var incumbentId = row.IncumbentVideoFileId!.Value;
+                    var owner = fallbackOwners.FirstOrDefault(candidate =>
+                                                                  candidate.Files.Any(file => file.Id == incumbentId));
+                    var incumbentFile = owner?.Files.FirstOrDefault(file => file.Id == incumbentId);
+                    if (owner is null || incumbentFile is null) continue;
+                    var myVideo = myVideosByEpisode[row.Episode];
+                    var (incumbentGroup, incumbentLanguage) =
+                        DownloadCompletionSettlement.ParseGroupAndLanguage(aniParser, incumbentFile.OriginalRelativePath,
+                                                                           owner.NamingSnapshot);
+                    var (myGroup, myLanguage) =
+                        DownloadCompletionSettlement.ParseGroupAndLanguage(aniParser, myVideo.OriginalRelativePath,
+                                                                           task.NamingSnapshot);
+                    if (DownloadTaskLookups.IsTakeoverEligibleIncumbent(
+                            owner.Status, owner.ReplacedByTaskId,
+                            DownloadTaskLookups.EpisodeFileVersion(aniParser, owner, incumbentFile, row.Episode),
+                            DownloadTaskLookups.EpisodeFileVersion(aniParser, task, myVideo, row.Episode, task.Files),
+                            incumbentGroup, incumbentLanguage, myGroup, myLanguage))
+                        wanted.Add(incumbentId);
+                }
+            }
+
             if (wanted.Count > 0)
             {
-                var owners = await db.DownloadTasks.Include(value => value.Files).AsNoTracking()
-                                     .Where(owner => owner.Status           == DownloadTaskStatus.Completed &&
-                                                     owner.ReplacedByTaskId == null                         &&
-                                                     owner.Files.Any(file => wanted.Contains(file.Id)))
-                                     .ToListAsync(ct);
-                foreach (var owner in owners)
+                var loadedFileIds = loadedOwners.Values
+                                                .SelectMany(owner => owner.Files)
+                                                .Select(file => file.Id)
+                                                .ToHashSet();
+                var missingWanted = wanted.Where(id => !loadedFileIds.Contains(id)).ToHashSet();
+                if (missingWanted.Count > 0)
+                {
+                    var extraOwners = await db.DownloadTasks.Include(value => value.Files).AsNoTracking()
+                                              .Where(owner => owner.Id               != task.Id                      &&
+                                                              owner.Status           == DownloadTaskStatus.Completed &&
+                                                              owner.ReplacedByTaskId == null                         &&
+                                                              owner.Files.Any(file => missingWanted.Contains(file.Id)))
+                                              .ToListAsync(ct);
+                    foreach (var extraOwner in extraOwners) loadedOwners[extraOwner.Id] = extraOwner;
+                }
+
+                foreach (var owner in loadedOwners.Values)
                 foreach (var video in owner.Files.Where(file => wanted.Contains(file.Id)))
                 {
                     result.Add(new ReplacementAsideEntry(owner.Id, owner.InfoHash, owner.SavePath,
@@ -892,7 +1003,7 @@ public sealed class DownloadFileService(
     ///     the recognized subtitle language suffix appended. A stem shared by multiple videos is ambiguous and is
     ///     not associated with either one; episode equality alone is never used here.
     /// </summary>
-    private static IEnumerable<DownloadTaskFile> UniquelyAssociatedSubtitles(DownloadTask owner, DownloadTaskFile video)
+    internal static IEnumerable<DownloadTaskFile> UniquelyAssociatedSubtitles(DownloadTask owner, DownloadTaskFile video)
     {
         var videoIdentity = OriginalContentIdentity(video);
         foreach (var subtitle in owner.Files.Where(file => file.Kind == DownloadFileKind.Subtitle))
@@ -1659,22 +1770,29 @@ public sealed class DownloadFileService(
                 throw new TargetPathOccupiedException("目标路径与同种子另一文件目标/当前路径相同或互为父子，不能安全执行。");
         }
 
-        var currentRoot = DownloadRoundLayout.Root(task);
-        var targetSizes = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
-        var sizeByIndex = task.Files.ToDictionary(file => file.FileIndex, file => file.Size);
+        var currentRoot   = DownloadRoundLayout.Root(task);
+        var sameRoot      = SameRoot(currentRoot, plan.Root);
+        var targetSizes   = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        var retainedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var filesByIndex  = task.Files.ToDictionary(file => file.FileIndex);
         foreach (var pair in plan.Paths)
         {
-            targetSizes[Join(plan.Root, pair.Value)]   = sizeByIndex[pair.Key];
-            targetSizes[Join(currentRoot, pair.Value)] = sizeByIndex[pair.Key];
+            var file      = filesByIndex[pair.Key];
+            var targetAbs = Join(plan.Root, pair.Value);
+            targetSizes[targetAbs]                     = file.Size;
+            targetSizes[Join(currentRoot, pair.Value)] = file.Size;
+            if (sameRoot && EqualPath(DownloadRoundLayout.CurrentRelative(task, file), pair.Value))
+                retainedPaths.Add(targetAbs);
         }
 
-        await ValidateKnownPathOccupancyAsync(db, session, task, targetSizes, ct, verificationMappingPaths);
+        await ValidateKnownPathOccupancyAsync(db, session, task, targetSizes, ct, verificationMappingPaths,
+                                              retainedPaths);
     }
 
     private static async Task ValidateKnownPathOccupancyAsync(
         ApplicationDbContext db, IQbittorrentSession session, DownloadTask task,
         IReadOnlyDictionary<string, long> targetSizes, CancellationToken ct,
-        HashSet<string>? verificationMappingPaths = null)
+        HashSet<string>? verificationMappingPaths = null, HashSet<string>? retainedPaths = null)
     {
         var targets = targetSizes.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
 
@@ -1711,7 +1829,9 @@ public sealed class DownloadFileService(
                         EqualPath(target, path)) continue;
                     var matchingReplacementFile = !hasPendingFileOperation         && EqualPath(target, path) &&
                                                   targetSizes[target] == file.Size &&
-                                                  HasVerifiedReuseEvidence(task, path, file.Size);
+                                                  (HasVerifiedReuseEvidence(task, path, file.Size) ||
+                                                   IsRetainedVerifiedReuse(task, other, target, file.Size,
+                                                                           retainedPaths));
                     if (matchingReplacementFile) continue;
                     var owner = string.IsNullOrWhiteSpace(other.NamingSnapshot)
                         ? other.Id.ToString()
@@ -1759,7 +1879,10 @@ public sealed class DownloadFileService(
                             // 复用证据驱动：本任务该文件经校验确认与占用方复用同一份数据时才共存；
                             // 证据绑定路径与大小，路径、选择或大小变化后作废（HasVerifiedReuseEvidence 内核对）。
                             case var _ when EqualPath(target, occupied) && targetSizes[target] == file.Size &&
-                                            HasVerifiedReuseEvidence(task, occupied, file.Size) :
+                                            (HasVerifiedReuseEvidence(task, occupied, file.Size) ||
+                                             (managedTask is not null &&
+                                              IsRetainedVerifiedReuse(task, managedTask, target, file.Size,
+                                                                      retainedPaths))) :
                                 continue;
                             case null :
                                 throw new
@@ -1782,6 +1905,18 @@ public sealed class DownloadFileService(
             }
         }
     }
+
+    /// <summary>
+    ///     本任务该文件在当前计划中保持原位未移动，且对方已持有该路径与大小的 ReusedVerified 证据
+    ///     （例如旧任务保留已复用正片、仅将同包未复用的外挂字幕迁让到 .replaced/）时，双方在原位的共享关系有效。
+    /// </summary>
+    private static bool IsRetainedVerifiedReuse(
+        DownloadTask task, DownloadTask other, string target, long size, HashSet<string>? retainedPaths) =>
+        retainedPaths is not null &&
+        retainedPaths.Contains(target) &&
+        task.Files.Any(file => file.Size == size &&
+                               EqualPath(DownloadRoundLayout.CurrentAbsolute(task, file), target)) &&
+        HasVerifiedReuseEvidence(other, target, size);
 
     private void Stage(DownloadTask task, FilePlan plan)
     {
@@ -2048,6 +2183,10 @@ public sealed class DownloadFileService(
 
         // Only publish paths after every remote rename and the asynchronous move have been observed.
         // 新一轮未确认时（校验映射、下载期改名）只清操作日志：成片路径须等校验或归档成功后发布。
+        var isAsideMove = task.Files.Any(file =>
+                                             file.PendingRenameTo!.StartsWith(".replaced/",
+                                                                              StringComparison.OrdinalIgnoreCase) &&
+                                             !EqualPath(file.PendingRenameFrom, file.PendingRenameTo));
         foreach (var file in task.Files)
         {
             file.CurrentRelativePath = file.PendingRenameTo!;
@@ -2085,9 +2224,28 @@ public sealed class DownloadFileService(
         task.PendingLayoutRequestedAtUtc = null;
         task.PendingLayoutRequestCount   = 0;
         task.NextObservationAtUtc        = null;
-        if (task.Status == DownloadTaskStatus.Completed) task.ArchiveReview = null;
+        var settledArchiveReview = task.Status == DownloadTaskStatus.Completed &&
+                                   task.ArchiveReview is not null              &&
+                                   publishRound                                &&
+                                   !isStagingTarget                            &&
+                                   verificationMappingPaths is null            &&
+                                   !isAsideMove;
+        if (settledArchiveReview) task.ArchiveReview = null;
+        var retiredOwnerIds = settledArchiveReview
+            ? await DownloadCompletionSettlement.SettleAsync(db, task, aniParser, episodeResolver, timeProvider, null,
+                                                             ct)
+            : [];
         await db.SaveChangesAsync(ct);
-        changeNotifier?.Notify(task.Id, false);
+        if (retiredOwnerIds.Count > 0)
+        {
+            changeNotifier?.Notify([task.Id, .. retiredOwnerIds], true);
+            reconcilePulse?.Pulse();
+        }
+        else
+        {
+            changeNotifier?.Notify(task.Id, false);
+        }
+
         return true;
     }
 
