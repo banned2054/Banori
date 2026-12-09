@@ -231,6 +231,93 @@ public sealed class DownloadDisplayPhaseRegressionTests
                                                    harness.Store.RecheckCalls.Count, harness.Store.ResumeCalls.Count));
     }
 
+    /// <summary>回归：重下时清空上一轮 100% 进度，准备完成恢复下载当轮即同步下载器真实进度。</summary>
+    [Fact]
+    public async Task Redownload_ClearsStaleProgressAndSyncsSnapshotWhenPreparationResumes()
+    {
+        using var harness = await SchedulingHarness.CreateAsync();
+        var       taskId  = await harness.CreateUploadAsync(SingleFileTorrent());
+        var       running = await RunToDownloadingAsync(harness, taskId);
+        var       hash    = running.InfoHash;
+
+        // 模拟上一轮下载到 100% 后文件整理失败（Progress = 1.0），且种子已不在下载器中。
+        await using (var db = await harness.Provider.GetRequiredService<IDbContextFactory<ApplicationDbContext>>()
+                                           .CreateDbContextAsync())
+        {
+            var tracked = await db.DownloadTasks.SingleAsync(item => item.Id == taskId);
+            tracked.Status               = DownloadTaskStatus.Failed;
+            tracked.FailedStep           = "文件整理";
+            tracked.Progress             = 1.0;
+            tracked.LastObservedCategory = QbittorrentTorrentCategory.Seeding;
+            await db.SaveChangesAsync();
+        }
+
+        harness.Store.Torrents.Remove(hash);
+        harness.Store.FileIdentities.Remove(hash);
+
+        using (var scope = harness.Provider.CreateScope())
+        {
+            await scope.ServiceProvider.GetRequiredService<DownloadService>().RetryAsync(taskId);
+        }
+
+        var retried = await ViewOfAsync(harness, taskId);
+        Assert.Null(retried.Progress);
+        Assert.False(retried.ShowsProgress);
+
+        // 驱动到准备完成恢复下载（刚恢复的当轮，不依赖下一轮普通同步）：进度应为 0.0 而非残留的 1.0。
+        var restarted = await RunToDownloadingAsync(harness, taskId);
+        Assert.False(restarted.IsSystemPaused);
+        Assert.Equal(0.0, restarted.Progress);
+        var view = await ViewOfAsync(harness, taskId);
+        Assert.Equal(DownloadDisplayPhase.Downloading, view.Phase);
+        Assert.Equal(0.0, view.Progress);
+    }
+
+    /// <summary>回归：复用校验放弃转隔离独立下载时清空旧校验进度，不再把旧进度带入新下载。</summary>
+    [Fact]
+    public async Task Isolation_ClearsStaleVerificationProgressBeforeRestartingDownload()
+    {
+        using var harness = await SchedulingHarness.CreateAsync();
+        var (taskId, hash) = await EnterVerifiedCheckAsync(harness);
+
+        // 校验期落库进度 0.9，随后校验报错触发隔离独立下载。
+        harness.Store.Torrents[hash] = harness.Store.Torrents[hash] with { Progress = 0.9 };
+        await SampleAsync(harness);
+        Assert.Equal(0.9, (await ViewOfAsync(harness, taskId)).Progress);
+
+        harness.Store.FinishRecheck(hash);
+        harness.Store.Torrents[hash] =
+            harness.Store.Torrents[hash] with { Category = QbittorrentTorrentCategory.Error };
+        await SampleAsync(harness);
+
+        var isolating = await ViewOfAsync(harness, taskId);
+        Assert.Equal(DownloadDisplayPhase.IsolationMigrating, isolating.Phase);
+        Assert.Null(isolating.Progress);
+        Assert.False(isolating.ShowsProgress);
+
+        // 下载器端停止后，推进隔离状态机直到在任务专属根重新添加并恢复下载。
+        harness.Store.Torrents[hash] =
+            harness.Store.Torrents[hash] with { Category = QbittorrentTorrentCategory.Stopped };
+        DownloadTask? restarted = null;
+        for (var i = 0; i < 12; i++)
+        {
+            await harness.AdvanceAsync(TimeSpan.FromSeconds(20));
+            restarted = await harness.GetTaskAsync(taskId);
+            if (restarted is
+                {
+                    Status        : DownloadTaskStatus.Downloading,
+                    IsSystemPaused: false,
+                    IsolationState: DownloadIsolationState.None
+                })
+                break;
+        }
+
+        Assert.NotNull(restarted);
+        Assert.False(restarted.IsSystemPaused);
+        Assert.Equal(DownloadIsolationState.None, restarted.IsolationState);
+        Assert.Equal(0.0, restarted.Progress);
+    }
+
     // ───────────────────────── 助手（最小复用第三阶段的构造方式） ─────────────────────────
 
     /// <summary>驱动普通任务（无复用候选）完成提交与准备，直到进入真实下载。</summary>

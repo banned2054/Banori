@@ -952,6 +952,9 @@ public sealed partial class DownloadService(
                                   // SupersededByTaskId、TorrentFile 与 NamingSnapshot，旧成片路径与逐集引用继续有效。
                                   update.VerificationIntent       = null;
                                   update.PendingSavePath          = null;
+                                  // 新一轮重下尚未观察到下载器进度，清掉上一轮残留进度与类别，避免展示旧的 100%。
+                                  update.Progress                 = null;
+                                  update.LastObservedCategory     = null;
                                   // 待确认提交根是尚未确认 Add 的占用证据：人工重试、失败状态与重启都保留，
                                   // 直到按 hash 确认接管或明确拒绝后收尾释放。
                                   update.TorrentMissingAtUtc      = null;
@@ -1582,6 +1585,8 @@ public sealed partial class DownloadService(
                               {
                                   update.Status                = DownloadTaskStatus.Downloading;
                                   update.PendingSubmitSavePath = addRoot;
+                                  update.Progress              = null;
+                                  update.LastObservedCategory  = null;
                                   if (!hadUnconfirmedSubmission) DownloadRoundLayout.ClearPendingAdds(update);
                                   if (preserveArchivedPieces) return;
                                   update.SavePath              = addRoot;
@@ -3268,10 +3273,13 @@ public sealed partial class DownloadService(
             file.UpdatedAtUtc        = timeProvider.GetUtcNow();
         }
 
-        tracked.VerificationIntent = null;
-        tracked.IsolationState     = DownloadIsolationState.Deleting;
-        tracked.IsSystemPaused     = true;
-        tracked.PendingSavePath    = null;
+        tracked.VerificationIntent   = null;
+        tracked.IsolationState       = DownloadIsolationState.Deleting;
+        tracked.IsSystemPaused       = true;
+        tracked.PendingSavePath      = null;
+        // 隔离将删除旧候选并独立重下，清掉旧校验/上一轮进度与观察类别。
+        tracked.Progress             = null;
+        tracked.LastObservedCategory = null;
         // 隔离会清空布局计划，对应的请求台账一并作废；路径决策记录隔离原因供诊断。
         tracked.PathDecision = new DownloadPathDecision
         {
@@ -3903,11 +3911,15 @@ public sealed partial class DownloadService(
         if (latest is not { Status: DownloadTaskStatus.Downloading, IsUserPaused: false, IsSystemPaused: true })
             return;
 
+        var observed = await WithSelectedContentProgressAsync(session, task, snapshot, cancellationToken);
         await session.ResumeAsync(task.InfoHash, cancellationToken);
         await UpdateTaskAsync(task.Id, DownloadTaskStatus.Downloading, update =>
         {
             update.IsSystemPaused       = false;
             update.PreparationStage     = DownloadPreparationStage.ReadyToRun;
+            update.Progress             = observed.Progress;
+            update.TotalSize            = observed.TotalSize;
+            update.LastObservedCategory = observed.Category;
             update.LastSyncedAtUtc      = timeProvider.GetUtcNow();
             update.NextObservationAtUtc = null;
         }, cancellationToken);
