@@ -342,10 +342,6 @@
     color: var(--bs-secondary-color);
 }
 
-.downloads-task-title {
-    max-width: 26rem;
-}
-
 .downloads-site-badge {
     white-space: nowrap;
 }

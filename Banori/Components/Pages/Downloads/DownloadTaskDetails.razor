@@ -2,34 +2,10 @@
 @using System.Globalization
 @implements IDisposable
 
-<div class="download-task-details p-3" aria-label="任务详细信息">
-	<div class="d-flex flex-wrap justify-content-between align-items-start gap-2 pb-2 mb-3 border-bottom">
-		<div class="min-w-0 flex-grow-1">
-			<div class="d-flex flex-wrap align-items-center gap-2">
-				<span class="fw-semibold text-break">@DisplayTitle</span>
-				<span class="badge @StatusBadgeClass">@Task.StatusText</span>
-				@if (Task is { ShowsProgress: true, Progress: { } progress })
-				{
-					<span class="d-inline-flex align-items-center gap-2 small text-body-secondary">
-						<span class="progress detail-inline-progress">
-							<span class="progress-bar" style="width: @(Math.Clamp(progress * 100, 0, 100).ToString("0.#", CultureInfo.InvariantCulture))%;"></span>
-						</span>
-						<span>@Task.ProgressCaption@(progress.ToString("0.0%", CultureInfo.InvariantCulture))</span>
-					</span>
-				}
-			</div>
-		</div>
-		@if (TaskActions is not null)
-		{
-			<div class="d-flex flex-wrap align-items-center gap-1 flex-shrink-0">
-				@TaskActions(Task)
-			</div>
-		}
-	</div>
-
+<div class="download-task-details" aria-label="任务详细信息">
 	@if (HasAlert)
 	{
-		<div class="d-flex flex-column gap-2 mb-3" aria-label="异常与恢复操作">
+		<div class="d-flex flex-column gap-2" aria-label="异常与恢复操作">
 			@if ((Task.Status is DownloadTaskStatus.Failed or DownloadTaskStatus.Lost) && string.IsNullOrEmpty(Task.Error))
 			{
 				<div class="alert alert-danger mb-0 py-2 px-3 d-flex flex-wrap justify-content-between align-items-center gap-2" role="alert">
@@ -99,11 +75,12 @@
 		</div>
 	}
 
-	<div class="detail-section mb-3">
-		<div class="detail-meta-grid">
-			<div class="detail-field detail-field-wide detail-field-primary">
-				<div class="detail-label">qB 种子名</div>
-				<div class="detail-value text-break fw-semibold">
+	<fieldset class="detail-group" aria-label="种子信息">
+		<legend class="detail-group-title">种子信息</legend>
+		<dl class="detail-grid">
+			<div class="detail-item detail-item-wide">
+				<dt>qB 种子名</dt>
+				<dd class="fw-semibold text-break">
 					@if (string.IsNullOrWhiteSpace(Task.NamingSnapshot))
 					{
 						<span class="text-body-secondary">—</span>
@@ -112,11 +89,11 @@
 					{
 						@Task.NamingSnapshot
 					}
-				</div>
+				</dd>
 			</div>
-			<div class="detail-field detail-field-wide">
-				<div class="detail-label">qB Hash</div>
-				<div class="detail-value d-flex flex-wrap align-items-center gap-2">
+			<div class="detail-item detail-item-wide">
+				<dt>qB Hash</dt>
+				<dd class="d-flex flex-wrap align-items-center gap-2">
 					@if (string.IsNullOrWhiteSpace(Task.InfoHash))
 					{
 						<span class="text-body-secondary">—</span>
@@ -125,22 +102,22 @@
 					{
 						<code class="font-monospace text-break user-select-all">@Task.InfoHash</code>
 						<button type="button"
-						        class="btn btn-sm py-0 px-2 @(IsCopied ? "btn-success" : "btn-outline-secondary")"
+						        class="btn detail-copy-btn @(IsCopied ? "btn-success" : "btn-outline-secondary")"
 						        aria-label="复制 qB Hash" @onclick="CopyInfoHashAsync">
 							@(IsCopied ? "已复制" : "复制")
 						</button>
 					}
-				</div>
+				</dd>
 			</div>
-			<div class="detail-field">
-				<div class="detail-label">动画名</div>
-				<div class="detail-value text-break">
+			<div class="detail-item detail-item-span-2">
+				<dt>动画名</dt>
+				<dd class="text-break">
 					@if (!string.IsNullOrWhiteSpace(Task.SubjectName))
 					{
 						<span>@Task.SubjectName</span>
 						@if (Task.SubjectId is { } subjectId)
 						{
-							<span class="text-body-secondary small ms-1">(Bangumi #@subjectId)</span>
+							<span class="text-body-secondary ms-1">(Bangumi #@subjectId)</span>
 						}
 					}
 					else if (Task.SubjectId is { } subjectId)
@@ -151,27 +128,23 @@
 					{
 						<span class="text-body-secondary">—</span>
 					}
-				</div>
+				</dd>
 			</div>
-			<div class="detail-field">
-				<div class="detail-label">集数</div>
-				<div class="detail-value">@EpisodeText</div>
+			<div class="detail-item">
+				<dt>总大小</dt>
+				<dd>@(Task.TotalSize is { } totalSize ? SizeText(totalSize) : "—")</dd>
 			</div>
-			<div class="detail-field">
-				<div class="detail-label">版本</div>
-				<div class="detail-value">v@(Task.Version)</div>
+			<div class="detail-item">
+				<dt>集数</dt>
+				<dd>@EpisodeText</dd>
 			</div>
-			<div class="detail-field">
-				<div class="detail-label">字幕组</div>
-				<div class="detail-value text-break">@SubtitleGroupText</div>
+			<div class="detail-item">
+				<dt>版本</dt>
+				<dd>v@(Task.Version)</dd>
 			</div>
-			<div class="detail-field">
-				<div class="detail-label">字幕语言</div>
-				<div class="detail-value">@OrDash(Task.SubtitleLanguage)</div>
-			</div>
-			<div class="detail-field">
-				<div class="detail-label">来源站点</div>
-				<div class="detail-value">
+			<div class="detail-item">
+				<dt>来源站点</dt>
+				<dd>
 					@if (string.IsNullOrWhiteSpace(Task.SiteSource))
 					{
 						<span class="text-body-secondary">—</span>
@@ -181,115 +154,111 @@
 						<span class="badge site-source-badge"
 						      data-site-source="@Task.SiteSource.Trim().ToLowerInvariant()">@Task.SiteSource</span>
 					}
-				</div>
+				</dd>
 			</div>
-			<div class="detail-field">
-				<div class="detail-label">总大小</div>
-				<div class="detail-value">@(Task.TotalSize is { } totalSize ? SizeText(totalSize) : "—")</div>
+			<div class="detail-item">
+				<dt>字幕组</dt>
+				<dd class="text-break">@SubtitleGroupText</dd>
 			</div>
-			<div class="detail-field detail-field-wide">
-				<div class="detail-label">RSS 标题</div>
-				<div class="detail-value text-break text-body-secondary">@OrDash(Task.TorrentName)</div>
+			<div class="detail-item">
+				<dt>字幕语言</dt>
+				<dd>@OrDash(Task.SubtitleLanguage)</dd>
 			</div>
-		</div>
-	</div>
+			<div class="detail-item detail-item-wide">
+				<dt>RSS 标题</dt>
+				<dd class="text-break text-body-secondary">@OrDash(Task.TorrentName)</dd>
+			</div>
+		</dl>
+	</fieldset>
 
-	<div class="detail-lower-grid">
-		<section class="detail-card p-3" aria-label="状态详细描述">
-			<h3 class="detail-card-title">状态与替换关系</h3>
-			<dl class="detail-kv-list mb-0">
-				<div class="detail-kv-row">
-					<dt>当前状态</dt>
-					<dd><span class="badge @StatusBadgeClass">@Task.StatusText</span></dd>
+	<fieldset class="detail-group" aria-label="状态与时间线">
+		<legend class="detail-group-title">状态与时间线</legend>
+		<dl class="detail-grid">
+			<div class="detail-item">
+				<dt>当前状态</dt>
+				<dd><span class="badge @StatusBadgeClass">@Task.StatusText</span></dd>
+			</div>
+			<div class="detail-item">
+				<dt>创建时间</dt>
+				<dd>@FormatTime(Task.CreatedAtUtc)</dd>
+			</div>
+			<div class="detail-item">
+				<dt>上次观察</dt>
+				<dd>@FormatTime(Task.LastSyncedAtUtc)</dd>
+			</div>
+			<div class="detail-item">
+				<dt>当前等待</dt>
+				<dd>@Task.WaitingForText</dd>
+			</div>
+			<div class="detail-item">
+				<dt>提交时间</dt>
+				<dd>@FormatTime(Task.SubmittedAtUtc)</dd>
+			</div>
+			<div class="detail-item">
+				<dt>下次观察</dt>
+				<dd>@(Task.NextObservationAtUtc is { } next && !Task.Status.IsFinal() ? FormatTime(next) : "—")</dd>
+			</div>
+			<div class="detail-item">
+				<dt>下一步</dt>
+				<dd>@OrDash(Task.NextStepText)</dd>
+			</div>
+			<div class="detail-item">
+				<dt>完成时间</dt>
+				<dd>@FormatTime(Task.CompletedAtUtc)</dd>
+			</div>
+			<div class="detail-item">
+				<dt>外部停止观察</dt>
+				<dd>@FormatTime(Task.ExternalStopObservedAtUtc)</dd>
+			</div>
+			@if (ExtraPhaseNotes.Count > 0)
+			{
+				<div class="detail-item detail-item-wide">
+					<dt>阶段说明</dt>
+					<dd>
+						@foreach (var note in ExtraPhaseNotes)
+						{
+							<div>@note</div>
+						}
+					</dd>
 				</div>
-				<div class="detail-kv-row">
-					<dt>当前等待</dt>
-					<dd>@Task.WaitingForText</dd>
+			}
+			@if (!string.IsNullOrWhiteSpace(Task.ProgressNote))
+			{
+				<div class="detail-item detail-item-wide">
+					<dt>进度说明</dt>
+					<dd>@Task.ProgressNote</dd>
 				</div>
-				@if (ExtraPhaseNotes.Count > 0)
-				{
-					<div class="detail-kv-row">
-						<dt>阶段说明</dt>
-						<dd>
-							@foreach (var note in ExtraPhaseNotes)
-							{
-								<div>@note</div>
-							}
-						</dd>
-					</div>
-				}
-				<div class="detail-kv-row">
-					<dt>下一步</dt>
-					<dd>@OrDash(Task.NextStepText)</dd>
+			}
+			@if (!string.IsNullOrWhiteSpace(Task.PathDecisionNote))
+			{
+				<div class="detail-item detail-item-wide">
+					<dt>路径决策</dt>
+					<dd>@Task.PathDecisionNote</dd>
 				</div>
-				@if (!string.IsNullOrWhiteSpace(Task.ProgressNote))
-				{
-					<div class="detail-kv-row">
-						<dt>进度说明</dt>
-						<dd>@Task.ProgressNote</dd>
-					</div>
-				}
-				@if (!string.IsNullOrWhiteSpace(Task.PathDecisionNote))
-				{
-					<div class="detail-kv-row">
-						<dt>路径决策</dt>
-						<dd>@Task.PathDecisionNote</dd>
-					</div>
-				}
-				@if (HasReplacesRelation)
-				{
-					<div class="detail-kv-row">
-						<dt>@(Task.ShowPendingReplacement ? "完成后将替换" : "替换自")</dt>
-						<dd class="text-break">@(Task.ReplacesNaming ?? ShortId(Task.ReplacesTaskId!.Value))</dd>
-					</div>
-				}
-				@if (HasReplacedByRelation)
-				{
-					<div class="detail-kv-row">
-						<dt>已被替换</dt>
-						<dd class="text-break">@(Task.ReplacedByNaming ?? ShortId(Task.ReplacedByTaskId!.Value))</dd>
-					</div>
-				}
-				@if (!HasReplacesRelation && !HasReplacedByRelation)
-				{
-					<div class="detail-kv-row">
-						<dt>替换关系</dt>
-						<dd class="text-body-secondary">—</dd>
-					</div>
-				}
-			</dl>
-		</section>
-
-		<section class="detail-card p-3" aria-label="任务时间线">
-			<h3 class="detail-card-title">时间线</h3>
-			<dl class="detail-kv-list mb-0">
-				<div class="detail-kv-row">
-					<dt>创建时间</dt>
-					<dd>@FormatTime(Task.CreatedAtUtc)</dd>
+			}
+			@if (HasReplacesRelation)
+			{
+				<div class="detail-item detail-item-wide">
+					<dt>@(Task.ShowPendingReplacement ? "完成后将替换" : "替换自")</dt>
+					<dd class="text-break">@(Task.ReplacesNaming ?? ShortId(Task.ReplacesTaskId!.Value))</dd>
 				</div>
-				<div class="detail-kv-row">
-					<dt>提交时间</dt>
-					<dd>@FormatTime(Task.SubmittedAtUtc)</dd>
+			}
+			@if (HasReplacedByRelation)
+			{
+				<div class="detail-item detail-item-wide">
+					<dt>已被替换</dt>
+					<dd class="text-break">@(Task.ReplacedByNaming ?? ShortId(Task.ReplacedByTaskId!.Value))</dd>
 				</div>
-				<div class="detail-kv-row">
-					<dt>完成时间</dt>
-					<dd>@FormatTime(Task.CompletedAtUtc)</dd>
+			}
+			@if (!HasReplacesRelation && !HasReplacedByRelation)
+			{
+				<div class="detail-item detail-item-wide">
+					<dt>替换关系</dt>
+					<dd class="text-body-secondary">—</dd>
 				</div>
-				<div class="detail-kv-row">
-					<dt>上次观察时间</dt>
-					<dd>@FormatTime(Task.LastSyncedAtUtc)</dd>
-				</div>
-				<div class="detail-kv-row">
-					<dt>下次观察时间</dt>
-					<dd>@(Task.NextObservationAtUtc is { } next && !Task.Status.IsFinal() ? FormatTime(next) : "—")</dd>
-				</div>
-				<div class="detail-kv-row">
-					<dt>外部停止观察时间</dt>
-					<dd>@FormatTime(Task.ExternalStopObservedAtUtc)</dd>
-				</div>
-			</dl>
-		</section>
-	</div>
+			}
+		</dl>
+	</fieldset>
 </div>
 
 @code {
@@ -305,9 +274,6 @@
 
 	[Parameter]
 	public string StatusBadgeClass { get; set; } = "text-bg-secondary";
-
-	[Parameter]
-	public RenderFragment<DownloadTaskView>? TaskActions { get; set; }
 
 	[Parameter]
 	public EventCallback<Guid> OnRetry { get; set; }
@@ -334,22 +300,6 @@
 	private bool IsCopied =>
 		!string.IsNullOrEmpty(_copiedHash) &&
 		string.Equals(_copiedHash, Task.InfoHash, StringComparison.Ordinal);
-
-	private string DisplayTitle
-	{
-		get
-		{
-			var subject  = string.IsNullOrWhiteSpace(Task.SubjectName) ? Task.NamingSnapshot : Task.SubjectName;
-			var episode  = Task.Episode is null ? string.Empty : $" 第{Task.Episode:0.##}集";
-			var language = string.IsNullOrWhiteSpace(Task.SubtitleLanguage) ? string.Empty : $" {Task.SubtitleLanguage}";
-			var group = string.IsNullOrWhiteSpace(Task.SubtitleGroup) ||
-			            string.Equals(Task.SubtitleGroup, Task.SubtitleLanguage, StringComparison.OrdinalIgnoreCase)
-				? string.Empty
-				: $" {Task.SubtitleGroup}";
-			var version = Task.Version > 1 ? $" v{Task.Version}" : string.Empty;
-			return $"{subject}{episode}{language}{group}{version}";
-		}
-	}
 
 	private string EpisodeText => Task.EpisodeDetailText;
 

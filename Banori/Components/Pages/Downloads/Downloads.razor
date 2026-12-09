@@ -485,9 +485,9 @@
 					        @onclick="() => SwitchTabAsync(DetailTab.Files)">文件列表</button>
 				</div>
 				<div class="d-flex align-items-center gap-2 min-w-0">
-					@if (_vm.SelectedTask is { } paneTask)
+					@if (_detailsExpanded && _vm.SelectedTask is { } paneTask)
 					{
-						<span class="small text-body-secondary text-truncate downloads-task-title">@DownloadStatusTitle(paneTask)</span>
+						@NormalTaskActions(paneTask)
 					}
 					<button type="button" class="btn btn-sm btn-outline-secondary flex-shrink-0"
 					        aria-expanded="@_detailsExpanded" @onclick="ToggleDetailsPaneAsync">
@@ -505,7 +505,6 @@
 							<DownloadTaskDetails Task="task"
 							                     Busy="_vm.Busy"
 							                     StatusBadgeClass="@StatusClass(task.Phase)"
-							                     TaskActions="NormalTaskActions"
 							                     OnRetry="RetryAsync"
 							                     OnRetryArchive="RetryArchiveAsync"
 							                     OnRedownload="RedownloadAsync"
