@@ -466,7 +466,7 @@ public sealed class DownloadTaskFilesTests
         Assert.Contains("字幕", html);
         Assert.Contains("解析到集数", html);
         Assert.Contains("特殊文件已过滤", html);
-        Assert.Contains("集数：1.5–2.5", html);
+        Assert.Contains(">1.5–2.5</td>", html);
         Assert.Equal(3, Count(html, "aria-label=\"修改 "));
         Assert.DoesNotContain("file-edit", html);
     }
@@ -481,6 +481,7 @@ public sealed class DownloadTaskFilesTests
         await vm.ToggleFilesAsync(id);
         vm.BeginFileEdit(id, 1);
         var before = await RenderAsync(vm, id);
+        Assert.Contains("role=\"dialog\"", before);
         Assert.Contains("从原始文件名重新识别", before);
         Assert.Contains("手工动画相对路径（相对动画根目录，可留空）", before);
         Assert.Contains("作品目录/文件名.mkv", before);
@@ -489,7 +490,7 @@ public sealed class DownloadTaskFilesTests
         Assert.Contains("value=\"Anime\"", before);
         Assert.Contains("value=\"Seed\"", before);
         Assert.DoesNotContain("value=\"Subtitle\"", before);
-        Assert.Contains("disabled>应用</button>", before);
+        Assert.Matches(@"<button[^>]*\bdisabled\b[^>]*>应用</button>", before);
         await vm.PreviewFileAsync(id, 1);
         var html = await RenderAsync(vm, id);
         Assert.Contains("需要更改 torrent 根目录", html);
@@ -500,7 +501,7 @@ public sealed class DownloadTaskFilesTests
         Assert.Contains("目标根目录", html);
         Assert.Contains("预览警告", html);
         Assert.Contains(">应用</button>", html);
-        Assert.DoesNotContain("disabled>应用</button>", html);
+        Assert.DoesNotMatch(@"<button[^>]*\bdisabled\b[^>]*>应用</button>", html);
     }
 
     [Fact]
@@ -558,11 +559,64 @@ public sealed class DownloadTaskFilesTests
         Assert.Contains("已被 fedcba98 承接", html);
         Assert.DoesNotContain("复用校验：复用已证实", html);
         Assert.Contains("复用校验：复用未证实（该次映射未通过/未确认）", html);
-        Assert.Contains("大小：3 MB", html);
-        Assert.Contains("大小：2 GB", html);
-        Assert.Contains("大小：1.5 KB", html);
-        Assert.Contains("大小：0 B", html);
-        Assert.Contains("大小：2 KB", html);
+        Assert.Contains(">3 MB</td>", html);
+        Assert.Contains(">2 GB</td>", html);
+        Assert.Contains(">1.5 KB</td>", html);
+        Assert.Contains(">0 B</td>", html);
+        Assert.Contains(">2 KB</td>", html);
+    }
+
+    [Fact]
+    public async Task Render_BuildsCompressedFolderTreeWithSizesAndAccessibleToggles()
+    {
+        using var harness = await DownloadServiceTests.CreateHarnessForPageTestsAsync();
+        var       id      = await harness.CreateUploadAsync(TestTorrentBytes.Create("Files Tree - 01"));
+        var service = new FakeFileService(id, new DownloadTaskFilesView(id, "Show",
+        [
+            new DownloadFileView(0, "Show/Season 1/EP01.mkv", "Show/Season 1/EP01.mkv", DownloadFileKind.Anime,
+                                 "AniParser 已解析到集数", 1m, null, null, 2L * 1024 * 1024, true, null, null, null, null),
+            new DownloadFileView(1, "Show/Season 1/Subs/EP01.ass", "Show/Season 1/Subs/EP01.ass",
+                                 DownloadFileKind.Subtitle, "已识别字幕", 1m, null, null, 1024 * 1024, true, null, null,
+                                 null, null),
+            new DownloadFileView(2, "Show/Extras/PV/PV01.mkv", "Show/Extras/PV/PV01.mkv", DownloadFileKind.Seed,
+                                 "特殊文件已过滤", null, null, null, 512 * 1024, false, "特殊文件", null, null, null)
+        ]));
+        var vm = CreateViewModel(harness, service);
+        await vm.ToggleFilesAsync(id);
+        var html = await RenderAsync(vm, id);
+
+        // 动画组 Show -> Season 1 被压缩为单链节点，子目录 Subs 完整路径保留在 title 中。
+        Assert.Contains("title=\"Show/Season 1\"", html);
+        Assert.Contains(">Show/Season 1</span>", html);
+        Assert.Contains("title=\"Show/Season 1/Subs\"", html);
+        Assert.Contains(">Subs</span>", html);
+        Assert.Contains(">3 MB</td>", html);
+        Assert.Contains(">1 MB</td>", html);
+        // Seed 组 Show -> Extras -> PV 全链压缩为一个目录节点。
+        Assert.Contains("title=\"Show/Extras/PV\"", html);
+        Assert.Contains(">Show/Extras/PV</span>", html);
+        Assert.Contains(">512 KB</td>", html);
+        Assert.Equal(3, Count(html, "aria-expanded=\"true\""));
+    }
+
+    [Fact]
+    public async Task Render_ShowsErrorInsideEditModalWhenApplyFails()
+    {
+        using var harness = await DownloadServiceTests.CreateHarnessForPageTestsAsync();
+        var       id      = await harness.CreateUploadAsync(TestTorrentBytes.Create("Files Modal Error - 01"));
+        var       service = new FakeFileService(id);
+        var       vm      = CreateViewModel(harness, service);
+        await vm.ToggleFilesAsync(id);
+        vm.BeginFileEdit(id, 0);
+        await vm.PreviewFileAsync(id, 0);
+        service.FailApply = true;
+        await vm.ApplyFileAsync(id, 0);
+
+        var html        = await RenderAsync(vm, id);
+        var dialogStart = html.IndexOf("role=\"dialog\"", StringComparison.Ordinal);
+        Assert.True(dialogStart >= 0);
+        Assert.Contains("下载器改名失败", html[dialogStart..]);
+        Assert.Equal(1, Count(html, "role=\"alert\""));
     }
 
     private static DownloadTasksPageViewModel CreateViewModel(

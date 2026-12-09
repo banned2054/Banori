@@ -1,0 +1,193 @@
+.download-task-files {
+    padding: 0.6rem 0.75rem 0.75rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.6rem;
+    background-color: var(--bs-body-bg);
+}
+
+.files-topbar {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.5rem 0.75rem;
+    font-size: 0.8rem;
+}
+
+.files-root-info {
+    min-width: 0;
+    flex: 1 1 auto;
+}
+
+.files-group {
+    border: 1px solid var(--bs-border-color);
+    border-radius: var(--bs-border-radius);
+    overflow: hidden;
+}
+
+.files-group-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    padding: 0.3rem 0.65rem;
+    background-color: var(--bs-tertiary-bg);
+    border-bottom: 1px solid var(--bs-border-color);
+    font-size: 0.8rem;
+    font-weight: 600;
+}
+
+.files-tree-table {
+    width: 100%;
+    min-width: 38rem;
+    margin: 0;
+    table-layout: fixed;
+    font-size: 0.8125rem;
+}
+
+.files-tree-table col.files-col-kind {
+    width: 11.5rem;
+}
+
+.files-tree-table col.files-col-episode {
+    width: 5.5rem;
+}
+
+.files-tree-table col.files-col-size {
+    width: 6rem;
+}
+
+.files-tree-table col.files-col-action {
+    width: 4.5rem;
+}
+
+.files-tree-table thead th {
+    font-size: 0.75rem;
+    font-weight: 600;
+    color: var(--bs-secondary-color);
+    background-color: var(--bs-body-bg);
+    padding: 0.25rem 0.5rem;
+    border-bottom: 1px solid var(--bs-border-color);
+    white-space: nowrap;
+}
+
+.files-tree-table tbody td {
+    padding: 0.24rem 0.5rem;
+    vertical-align: middle;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.files-tree-table tbody tr:last-child > td {
+    border-bottom: 0;
+}
+
+.files-tree-table tbody tr.files-folder-row {
+    cursor: pointer;
+    user-select: none;
+}
+
+.files-tree-table tbody tr.files-folder-row > td {
+    --bs-table-bg-state: rgba(var(--bs-secondary-rgb), 0.06);
+    font-weight: 500;
+}
+
+.files-tree-table tbody tr.files-folder-row:hover > td {
+    --bs-table-bg-state: rgba(var(--bs-secondary-rgb), 0.12);
+}
+
+.files-tree-table tbody tr.files-file-row:hover > td {
+    --bs-table-bg-state: rgba(var(--bs-primary-rgb), 0.06);
+}
+
+.files-tree-table tbody tr.files-file-row.is-unselected > td {
+    color: var(--bs-secondary-color);
+}
+
+.tree-name-cell {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+    min-width: 0;
+}
+
+.tree-folder-toggle {
+    width: 100%;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+}
+
+.tree-folder-toggle:focus-visible {
+    outline: 2px solid var(--bs-primary);
+    outline-offset: 2px;
+    border-radius: 0.2rem;
+}
+
+.tree-caret {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 0.9rem;
+    color: var(--bs-secondary-color);
+    font-size: 0.65rem;
+    flex-shrink: 0;
+}
+
+.tree-icon {
+    flex-shrink: 0;
+    opacity: 0.85;
+}
+
+.tree-icon-folder {
+    color: var(--bs-warning);
+}
+
+.tree-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.tree-badges {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.25rem;
+}
+
+.files-badge-muted {
+    background-color: var(--bs-tertiary-bg);
+    color: var(--bs-secondary-color);
+    border: 1px solid var(--bs-border-color);
+}
+
+.tree-episode-cell {
+    font-variant-numeric: tabular-nums;
+}
+
+.tree-size-cell {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+}
+
+.tree-edit-btn {
+    padding: 0.05rem 0.45rem;
+    font-size: 0.75rem;
+    line-height: 1.45;
+}
+
+.file-meta-box {
+    background-color: var(--bs-tertiary-bg);
+    border: 1px solid var(--bs-border-color);
+    border-radius: var(--bs-border-radius);
+    padding: 0.55rem 0.75rem;
+    font-size: 0.8rem;
+}
