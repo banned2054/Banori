@@ -150,6 +150,97 @@ public sealed class AnimeQueriesTests
         Assert.Equal(winner, episodeAfter.Final.TaskId);
     }
 
+    [Fact]
+    public async Task ListAsync_CollectionTask_ExpandsSelectedContentFiles()
+    {
+        using var harness   = await AnimeQueriesHarness.CreateAsync();
+        var       subjectId = await harness.AddSubjectAsync("猫与龙");
+        var collectionId = await harness.AddTaskAsync(subjectId, null, DownloadTaskStatus.Completed, 1,
+                                                      group : "喵萌奶茶屋", language : "JpSc");
+        await harness.AddTaskFileAsync(collectionId, 0, "Neko/【喵萌奶茶屋】[Neko to Ryuu][01][1080p][简日双语].mkv");
+        await harness.AddTaskFileAsync(collectionId, 1, "Neko/【喵萌奶茶屋】[Neko to Ryuu][01][1080p][简日双语].ass");
+        await harness.AddTaskFileAsync(collectionId, 2, "Neko/【喵萌奶茶屋】[Neko to Ryuu][02][1080p][简日双语].mkv");
+        await harness.AddTaskFileAsync(collectionId, 3, "Neko/SP_A.mp4", episodeOverride : 3m);
+        await harness.AddTaskFileAsync(collectionId, 4, "Neko/【喵萌奶茶屋】[Neko to Ryuu][04][1080p][简日双语].mkv",
+                                       isSelected : false);
+        await harness.AddTaskFileAsync(collectionId, 5, "Neko/【喵萌奶茶屋】[Neko to Ryuu][05][1080p][简日双语].mkv",
+                                       kind : DownloadFileKind.Seed);
+        await harness.AddTaskFileAsync(collectionId, 6, "Neko/【喵萌奶茶屋】[Neko to Ryuu][06-07][1080p][简日双语].mkv",
+                                       episodeOverride : 6m, episodeEndOverride : 7m);
+
+        var card = Assert.Single(await harness.Queries.ListAsync());
+
+        Assert.Equal("猫与龙", card.DisplayName);
+        Assert.Equal([1m, 2m, 3m], card.Episodes.Select(episode => episode.Episode));
+        Assert.All(card.Episodes, episode =>
+        {
+            Assert.Equal(collectionId, episode.Final.TaskId);
+            Assert.Equal("喵萌奶茶屋", episode.Final.Group);
+            Assert.Equal("JpSc", episode.Final.Language);
+        });
+    }
+
+    [Fact]
+    public async Task ListAsync_CollectionAndSingleEpisodeTasks_ResolvesCurrentPerEpisode()
+    {
+        using var harness   = await AnimeQueriesHarness.CreateAsync();
+        var       subjectId = await harness.AddSubjectAsync("猫与龙");
+        var       t0        = new DateTimeOffset(2026, 12, 9, 8, 0, 0, TimeSpan.Zero);
+        var       t1        = t0.AddHours(1);
+        var collectionId = await harness.AddTaskAsync(subjectId, null, DownloadTaskStatus.Completed, 1,
+                                                      created : t0, group : "喵萌奶茶屋");
+        await harness.AddTaskFileAsync(collectionId, 0, "Neko/【喵萌奶茶屋】[Neko to Ryuu][01][1080p][简日双语].mkv");
+        await harness.AddTaskFileAsync(collectionId, 1, "Neko/【喵萌奶茶屋】[Neko to Ryuu][02][1080p][简日双语].mkv",
+                                       isSelected : false);
+        var singleId = await harness.AddTaskAsync(subjectId, 2m, DownloadTaskStatus.Completed, 2,
+                                                  created : t1, group : "ANi");
+
+        var card = Assert.Single(await harness.Queries.ListAsync());
+
+        Assert.Equal([1m, 2m], card.Episodes.Select(episode => episode.Episode));
+        Assert.Equal(collectionId, card.Episodes[0].Final.TaskId);
+        Assert.Equal(singleId, card.Episodes[1].Final.TaskId);
+    }
+
+    [Fact]
+    public async Task ListAsync_CollectionAndSingleEpisodeTasks_SameEpisode_HigherVersionWins()
+    {
+        using var harness   = await AnimeQueriesHarness.CreateAsync();
+        var       subjectId = await harness.AddSubjectAsync("猫与龙");
+        var       t0        = new DateTimeOffset(2026, 12, 9, 8, 0, 0, TimeSpan.Zero);
+        var       t1        = t0.AddHours(1);
+        var collectionId = await harness.AddTaskAsync(subjectId, null, DownloadTaskStatus.Completed, 1,
+                                                      version : 1, created : t0, group : "喵萌奶茶屋");
+        await harness.AddTaskFileAsync(collectionId, 0, "Neko/【喵萌奶茶屋】[Neko to Ryuu][01][1080p][简日双语].mkv");
+        var singleId = await harness.AddTaskAsync(subjectId, 1m, DownloadTaskStatus.Completed, 2,
+                                                  version : 2, created : t1, group : "ANi");
+
+        var card    = Assert.Single(await harness.Queries.ListAsync());
+        var episode = Assert.Single(card.Episodes);
+
+        Assert.Equal(1m, episode.Episode);
+        Assert.Equal(singleId, episode.Final.TaskId);
+        Assert.Equal(2, episode.Final.Version);
+    }
+
+    [Fact]
+    public async Task ListAsync_CollectionTaskWithoutValidSelectedEpisodes_DoesNotCreateCard()
+    {
+        using var harness      = await AnimeQueriesHarness.CreateAsync();
+        var       subjectId    = await harness.AddSubjectAsync("猫与龙");
+        var       collectionId = await harness.AddTaskAsync(subjectId, null, DownloadTaskStatus.Completed, 1);
+        await harness.AddTaskFileAsync(collectionId, 0, "Neko/【喵萌奶茶屋】[Neko to Ryuu][01][1080p][简日双语].mkv",
+                                       isSelected : false);
+        await harness.AddTaskFileAsync(collectionId, 1, "Neko/【喵萌奶茶屋】[Neko to Ryuu][02][1080p][简日双语].mkv",
+                                       kind : DownloadFileKind.Seed);
+        await harness.AddTaskFileAsync(collectionId, 2, "Neko/【喵萌奶茶屋】[Neko to Ryuu][03-04][1080p][简日双语].mkv",
+                                       episodeOverride : 3m, episodeEndOverride : 4m);
+
+        var cards = await harness.Queries.ListAsync();
+
+        Assert.Empty(cards);
+    }
+
     private sealed class AnimeQueriesHarness : IDisposable
     {
         private readonly DirectoryInfo   _directory;
@@ -259,6 +350,29 @@ public sealed class AnimeQueriesTests
                 Status         = FeedItemStatus.Accepted,
                 SubjectId      = subjectId,
                 Episode        = episode
+            });
+            await db.SaveChangesAsync();
+        }
+
+        public async Task AddTaskFileAsync(Guid taskId, int fileIndex, string relativePath,
+                                           DownloadFileKind kind = DownloadFileKind.Anime,
+                                           bool isSelected = true, decimal? episodeOverride = null,
+                                           decimal? episodeEndOverride = null)
+        {
+            await using var db = await Factory.CreateDbContextAsync();
+            db.DownloadTaskFiles.Add(new DownloadTaskFile
+            {
+                Id                    = Guid.NewGuid(),
+                DownloadTaskId        = taskId,
+                FileIndex             = fileIndex,
+                OriginalRelativePath  = relativePath,
+                CurrentRelativePath   = relativePath,
+                Size                  = 1024,
+                Kind                  = kind,
+                IsSelectedForDownload = isSelected,
+                EpisodeNumberOverride = episodeOverride,
+                EpisodeEndOverride    = episodeEndOverride,
+                UpdatedAtUtc          = DateTimeOffset.UnixEpoch
             });
             await db.SaveChangesAsync();
         }

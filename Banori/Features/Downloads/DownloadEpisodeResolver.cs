@@ -12,15 +12,20 @@ namespace Banori.Features.Downloads;
 /// </summary>
 public sealed class DownloadEpisodeResolver(AniParser aniParser, SubjectEpisodeCorrectionPolicy correctionPolicy)
 {
-    public decimal? EpisodeOf(DownloadTask task, DownloadTaskFile file)
+    public decimal? EpisodeOf(DownloadTask task, DownloadTaskFile file) =>
+        EpisodeOf(task.SubjectId, file.Kind, file.EpisodeNumberOverride, file.EpisodeEndOverride,
+                  file.OriginalRelativePath);
+
+    public decimal? EpisodeOf(int? subjectId, DownloadFileKind kind, decimal? episodeNumberOverride,
+                              decimal? episodeEndOverride, string originalRelativePath)
     {
-        if (file.Kind == DownloadFileKind.Seed) return null;
-        if (file.EpisodeEndOverride is { } episodeEnd)
-            return file.EpisodeNumberOverride == episodeEnd ? episodeEnd : null;
-        if (file.EpisodeNumberOverride is { } overrideEpisode) return overrideEpisode;
-        var parsed = aniParser.Parse(FileName(file.OriginalRelativePath));
+        if (kind == DownloadFileKind.Seed) return null;
+        if (episodeEndOverride is { } episodeEnd)
+            return episodeNumberOverride == episodeEnd ? episodeEnd : null;
+        if (episodeNumberOverride is { } overrideEpisode) return overrideEpisode;
+        var parsed = aniParser.Parse(FileName(originalRelativePath));
         if (parsed?.Episode is not { } raw) return null;
-        return correctionPolicy.Apply(task.SubjectId, raw).Episode;
+        return correctionPolicy.Apply(subjectId, raw).Episode;
     }
 
     /// <summary>取 unix 风格相对路径的文件名供解析用；下载服务的共用助手，避免多处拷贝漂移。</summary>

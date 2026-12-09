@@ -1,3 +1,5 @@
+using Banned.AniParser;
+using Banori.Core.Subjects;
 using Banori.Core.Torrents;
 using Banori.Data;
 using Banori.Features.Downloads;
@@ -15,7 +17,7 @@ public sealed record AnimeCard(
     DateTimeOffset?             FirstTorrentAtUtc,
     DateTimeOffset?             LastTorrentAtUtc);
 
-/// <summary>一个同集（按任务上记录的集数分组）及其现任任务；被替换的旧版本不参与聚合。</summary>
+/// <summary>一个同集（按任务级或合集文件解析的集数分组）及其现任任务；被替换的旧版本不参与聚合。</summary>
 public sealed record AnimeEpisode(decimal Episode, AnimeEpisodeLine Final);
 
 /// <summary>单集的现任下载任务：字幕组、语言、版本与登记时间取自任务快照，状态取自执行链。</summary>
@@ -30,27 +32,34 @@ public sealed record AnimeEpisodeLine(
 /// <summary>
 ///     动画总览查询：把下载任务按 Subject 与集数聚合为封面墙数据。
 ///     只要有任务才出现：未产生下载的 RSS 条目不显示；被替换的旧版本任务也不显示，每集只剩现任。
+///     单集任务取任务级集数，合集任务从选中的内容文件解析各集集数并展开。
 /// </summary>
-public sealed class AnimeQueries(IDbContextFactory<ApplicationDbContext> dbContextFactory)
+public sealed class AnimeQueries(
+    IDbContextFactory<ApplicationDbContext> dbContextFactory,
+    DownloadEpisodeResolver?                episodeResolver = null)
 {
+    private readonly DownloadEpisodeResolver _episodeResolver =
+        episodeResolver ?? new DownloadEpisodeResolver(new AniParser(), new SubjectEpisodeCorrectionPolicy());
+
     public async Task<IReadOnlyList<AnimeCard>> ListAsync(CancellationToken cancellationToken = default)
     {
         await using var db = await dbContextFactory.CreateDbContextAsync(cancellationToken);
-        var rows = await db.DownloadTasks.AsNoTracking()
-                           .Where(task => task.SubjectId != null &&
-                                          task.Episode   != null &&
-                                          task.Status    != DownloadTaskStatus.Replaced)
-                           .Select(task => new
-                            {
-                                SubjectId = task.SubjectId!.Value,
-                                Episode   = task.Episode!.Value,
-                                task.Id,
-                                task.NamingIngredients,
-                                task.Version,
-                                task.Status,
-                                task.CreatedAtUtc
-                            })
-                           .ToListAsync(cancellationToken);
+        var tasks = await db.DownloadTasks.AsNoTracking()
+                            .Where(task => task.SubjectId != null &&
+                                           task.Status    != DownloadTaskStatus.Replaced)
+                            .Select(task => new TaskRow(
+                                        task.Id,
+                                        task.SubjectId!.Value,
+                                        task.Episode,
+                                        task.NamingIngredients,
+                                        task.Version,
+                                        task.Status,
+                                        task.CreatedAtUtc))
+                            .ToListAsync(cancellationToken);
+        if (tasks.Count == 0) return [];
+
+        var filesByTaskId = await LoadCollectionFilesAsync(db, tasks, cancellationToken);
+        var rows          = ExpandEpisodeRows(tasks, filesByTaskId);
         if (rows.Count == 0) return [];
 
         var subjectIds = rows.Select(row => row.SubjectId).Distinct().ToList();
@@ -120,4 +129,81 @@ public sealed class AnimeQueries(IDbContextFactory<ApplicationDbContext> dbConte
                    .OrderBy(card => card.DisplayName, StringComparer.CurrentCulture)
                    .ToList();
     }
+
+    private static async Task<Dictionary<Guid, List<CollectionFileRow>>> LoadCollectionFilesAsync(
+        ApplicationDbContext db, IReadOnlyList<TaskRow> tasks, CancellationToken cancellationToken)
+    {
+        var collectionTaskIds = tasks.Where(task => task.Episode is null).Select(task => task.Id).ToList();
+        if (collectionTaskIds.Count == 0) return [];
+
+        var files = await db.DownloadTaskFiles.AsNoTracking()
+                            .Where(file => collectionTaskIds.Contains(file.DownloadTaskId) &&
+                                           file.IsSelectedForDownload &&
+                                           file.Kind != DownloadFileKind.Seed)
+                            .Select(file => new CollectionFileRow(
+                                        file.DownloadTaskId,
+                                        file.Kind,
+                                        file.EpisodeNumberOverride,
+                                        file.EpisodeEndOverride,
+                                        file.OriginalRelativePath))
+                            .ToListAsync(cancellationToken);
+
+        return files.GroupBy(file => file.DownloadTaskId)
+                    .ToDictionary(group => group.Key, group => group.ToList());
+    }
+
+    private List<TaskEpisodeRow> ExpandEpisodeRows(
+        IReadOnlyList<TaskRow> tasks, IReadOnlyDictionary<Guid, List<CollectionFileRow>> filesByTaskId)
+    {
+        var rows = new List<TaskEpisodeRow>(tasks.Count);
+        foreach (var task in tasks)
+        {
+            if (task.Episode is { } singleEpisode)
+            {
+                rows.Add(new TaskEpisodeRow(task.SubjectId, singleEpisode, task.Id, task.NamingIngredients,
+                                            task.Version, task.Status, task.CreatedAtUtc));
+                continue;
+            }
+
+            if (!filesByTaskId.TryGetValue(task.Id, out var files)) continue;
+
+            var seenEpisodes = new HashSet<decimal>();
+            foreach (var file in files)
+            {
+                var episode = _episodeResolver.EpisodeOf(task.SubjectId, file.Kind, file.EpisodeNumberOverride,
+                                                         file.EpisodeEndOverride, file.OriginalRelativePath);
+                if (episode is not { } resolved || !seenEpisodes.Add(resolved)) continue;
+
+                rows.Add(new TaskEpisodeRow(task.SubjectId, resolved, task.Id, task.NamingIngredients,
+                                            task.Version, task.Status, task.CreatedAtUtc));
+            }
+        }
+
+        return rows;
+    }
+
+    private sealed record TaskRow(
+        Guid               Id,
+        int                SubjectId,
+        decimal?           Episode,
+        string?            NamingIngredients,
+        int                Version,
+        DownloadTaskStatus Status,
+        DateTimeOffset     CreatedAtUtc);
+
+    private sealed record CollectionFileRow(
+        Guid             DownloadTaskId,
+        DownloadFileKind Kind,
+        decimal?         EpisodeNumberOverride,
+        decimal?         EpisodeEndOverride,
+        string           OriginalRelativePath);
+
+    private sealed record TaskEpisodeRow(
+        int                SubjectId,
+        decimal            Episode,
+        Guid               Id,
+        string?            NamingIngredients,
+        int                Version,
+        DownloadTaskStatus Status,
+        DateTimeOffset     CreatedAtUtc);
 }
