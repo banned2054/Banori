@@ -300,7 +300,7 @@ public sealed partial class DownloadVerificationTests
     }
 
     [Fact]
-    public async Task Archive_DormantSamePathWithoutVerificationCannotBypassOccupancy()
+    public async Task Archive_MissingDormantSupersededOwnerAutoReleasesAndArchives()
     {
         using var harness = await VerificationHarness.CreateAsync();
         await harness.SaveSelectionRulesAsync(NekoRules());
@@ -326,10 +326,17 @@ public sealed partial class DownloadVerificationTests
         await PrepareReplacementAfterFailedCheckAsync(harness, taskId);
         CompleteTorrent(harness, task.InfoHash);
         await harness.ReconcileAsync();
-        var held = await harness.GetTaskAsync(taskId);
-        Assert.Equal(TaskRootOf(harness, taskId), held.SavePath);
-        Assert.NotNull(held.ArchiveReview);
-        Assert.NotNull(held.ArchiveReview);
+        var archived = await harness.GetTaskAsync(taskId);
+        Assert.Equal(old.SavePath, archived.SavePath);
+        Assert.Null(archived.ArchiveReview);
+
+        await using (var db = await harness.CreateDbContextAsync())
+        {
+            var released = await db.DownloadTasks.Include(t => t.Files).SingleAsync(t => t.Id == oldId);
+            Assert.All(released.Files,
+                       file => Assert.StartsWith($".replaced/{oldId:N}/{taskId:N}-", file.CurrentRelativePath,
+                                                 StringComparison.OrdinalIgnoreCase));
+        }
     }
 
     [Theory]

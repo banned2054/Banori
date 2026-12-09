@@ -1292,7 +1292,7 @@ public sealed class DownloadFileServiceTests
     }
 
     [Fact]
-    public async Task ReplacedCompletedTaskWithoutQbTorrent_HoldsArchiveForReview()
+    public async Task ReplacedCompletedTaskWithoutQbTorrent_AutoReleasesAndArchives()
     {
         await using var h           = await Harness.Create("【喵萌奶茶屋】[Test Anime][01][1080p][简日双语].mkv");
         var             incumbentId = Guid.NewGuid();
@@ -1334,14 +1334,82 @@ public sealed class DownloadFileServiceTests
             await db.SaveChangesAsync();
         }
 
-        // 现任种子已移除：无法借其迁让，等路径放行随之取消——占用阻塞进入待核对，绝不直接覆盖旧数据。
+        // 现任种子已缺种且无其他任务/外部种子交叉引用：自动放行覆盖归档并解除旧主路径占位。
+        Assert.True(await h.Service.ArchiveCompletedAsync(h.Task.Id));
+        var archived = await h.Load();
+        Assert.Equal("E01.mkv", archived.Files.Single().CurrentRelativePath);
+        Assert.Null(archived.ArchiveReview);
+
+        await using (var db = await h.Factory.CreateDbContextAsync())
+        {
+            var released = await db.DownloadTasks.Include(value => value.Files)
+                                   .SingleAsync(value => value.Id == incumbentId);
+            var releasedFile = released.Files.Single();
+            Assert.StartsWith($".replaced/{incumbentId:N}/{h.Task.Id:N}-0", releasedFile.CurrentRelativePath,
+                              StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(releasedFile.CurrentRelativePath, releasedFile.PublishedRelativePath);
+        }
+    }
+
+    [Fact]
+    public async Task ReplacedCompletedTaskWithoutQbTorrent_StillBlocksWhenExternalTorrentOccupiesPath()
+    {
+        await using var h           = await Harness.Create("【喵萌奶茶屋】[Test Anime][01][1080p][简日双语].mkv");
+        var             incumbentId = Guid.NewGuid();
+        await using (var db = await h.Factory.CreateDbContextAsync())
+        {
+            db.Add(new MediaSubject { Id = 123, Name = "Test Anime", NameCn = "Test Anime", Platform = "TV" });
+            await db.SaveChangesAsync();
+        }
+
+        await h.Service.InitializeAsync(h.Task.Id);
+        await h.Update(task =>
+        {
+            task.SubjectId = 123;
+            task.Version   = 2;
+        });
+        await using (var db = await h.Factory.CreateDbContextAsync())
+        {
+            var incumbentFileId = Guid.NewGuid();
+            var incumbent = new DownloadTask
+            {
+                Id        = incumbentId, InfoHash = new string('a', 40), SavePath = "/downloads/Media/Anime",
+                SubjectId = 123, Episode          = 1, Version = 1, Status = DownloadTaskStatus.Completed
+            };
+            incumbent.Files.Add(new DownloadTaskFile
+            {
+                Id                   = incumbentFileId, DownloadTaskId = incumbent.Id, FileIndex = 0,
+                OriginalRelativePath = "old.mkv", CurrentRelativePath  = "E01.mkv", Size         = 1024
+            });
+            db.Add(incumbent);
+            var myFileId = await db.DownloadTaskFiles.AsNoTracking()
+                                   .Where(file => file.DownloadTaskId == h.Task.Id)
+                                   .Select(file => file.Id).SingleAsync();
+            db.EpisodeVersions.Add(new EpisodeVersion
+            {
+                SubjectId = 123, Episode = 1, IncumbentVideoFileId = incumbentFileId, PendingVideoFileId = myFileId
+            });
+            await db.SaveChangesAsync();
+        }
+
+        // 外部种子仍占同一路径：即使受管旧主已缺种也必须拦截并保持旧主路径不动。
+        var externalHash = new string('b', 40);
+        h.Store.AddTorrent(externalHash, "external", QbittorrentTorrentCategory.Seeding, 1, "/downloads/Media/Anime",
+                           ["E01.mkv"], ["other"]);
+        h.Store.FileIdentities[externalHash] = [new TorrentFileSnapshot(0, "E01.mkv", 2048)];
+
         Assert.True(await h.Service.ArchiveCompletedAsync(h.Task.Id));
         var held = await h.Load();
         Assert.NotEqual("E01.mkv", held.Files.Single().CurrentRelativePath);
         Assert.Empty(h.Store.RenameFileCalls);
-        var review = DownloadArchiveReview.FromJson(held.ArchiveReview);
-        Assert.NotNull(review);
-        Assert.NotEmpty(review.Reason);
+        Assert.NotNull(DownloadArchiveReview.FromJson(held.ArchiveReview));
+
+        await using (var db = await h.Factory.CreateDbContextAsync())
+        {
+            var unchanged = await db.DownloadTasks.Include(value => value.Files)
+                                    .SingleAsync(value => value.Id == incumbentId);
+            Assert.Equal("E01.mkv", unchanged.Files.Single().CurrentRelativePath);
+        }
     }
 
     [Fact]

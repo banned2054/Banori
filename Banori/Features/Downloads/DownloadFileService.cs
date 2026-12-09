@@ -609,12 +609,15 @@ public sealed class DownloadFileService(
         if (!intraTask && !adoptExisting && snapshot.Progress >= 1)
             return await ExecuteCompletionArchivalAsync(db, session, task, plan, snapshot, cancellationToken);
 
-        var asideReady = await MoveConflictingReplacementFilesAsideAsync(db, session, task, plan, snapshot,
-                                                                         cancellationToken);
+        var (asideReady, missingOwnerReleases) =
+            await MoveConflictingReplacementFilesAsideAsync(db, session, task, plan, snapshot, cancellationToken);
         if (!asideReady) return false;
-        await ValidatePlanAsync(db, session, task, plan, cancellationToken);
+        var releasedFileIds = ReleasedFileIdsOf(missingOwnerReleases);
+        await ValidatePlanAsync(db, session, task, plan, cancellationToken, releasedOwnerFileIds : releasedFileIds);
+        ApplyMissingOwnerReleases(task, missingOwnerReleases);
         Stage(task, plan);
         await db.SaveChangesAsync(cancellationToken);
+        foreach (var (owner, _) in missingOwnerReleases) changeNotifier?.Notify(owner.Id, false);
         var executed = await ExecutePendingAsync(db, session, task, cancellationToken);
         if (!executed) changeNotifier?.Notify(task.Id, false);
         return executed;
@@ -640,23 +643,28 @@ public sealed class DownloadFileService(
             return true;
         }
 
+        List<(DownloadTask Owner, List<DownloadTaskFile> Files)> missingOwnerReleases;
         try
         {
-            var asideReady = await MoveConflictingReplacementFilesAsideAsync(db, session, task, plan,
-                                                                             snapshot, ct);
+            bool asideReady;
+            (asideReady, missingOwnerReleases) =
+                await MoveConflictingReplacementFilesAsideAsync(db, session, task, plan, snapshot, ct);
             if (!asideReady) return false;
-            await ValidatePlanAsync(db, session, task, plan, ct);
+            var releasedFileIds = ReleasedFileIdsOf(missingOwnerReleases);
+            await ValidatePlanAsync(db, session, task, plan, ct, releasedOwnerFileIds : releasedFileIds);
         }
         catch (TargetPathOccupiedException exception)
         {
-            // 占用不可自动迁让（现任种子已移除、外部种子占位、迁让路径被交叉引用等）：
+            // 占用不可自动迁让（外部种子占位、迁让路径被交叉引用、旧主仍有未决操作等）：
             // 保留任务目录并记录待核对，不做任何移动。
             await SaveArchiveReviewAsync(db, task, exception.Message, ct);
             return true;
         }
 
+        ApplyMissingOwnerReleases(task, missingOwnerReleases);
         Stage(task, plan);
         await db.SaveChangesAsync(ct);
+        foreach (var (owner, _) in missingOwnerReleases) changeNotifier?.Notify(owner.Id, false);
         var executed = await ExecutePendingAsync(db, session, task, ct);
         if (!executed)
         {
@@ -683,17 +691,19 @@ public sealed class DownloadFileService(
     }
 
     /// <summary>
-    ///     新文件完成后迁让仍占目标的受管旧版及关联字幕。迁让前检查其他引用；仅有效复用证据允许同路径共存。返回 false 表示仍在等待远端操作确认。
+    ///     新文件完成后迁让仍占目标的受管旧版及关联字幕。迁让前检查其他引用；仅有效复用证据允许同路径共存。
+    ///     种子已不在下载器中的缺种旧主无远端可迁让：确认无其他交叉引用后返回待释放列表，由调用方在整份归档计划
+    ///     校验通过后与 Stage 同一事务解除旧路径占位。返回 Ready=false 表示仍在等待远端操作确认。
     /// </summary>
-    private async Task<bool> MoveConflictingReplacementFilesAsideAsync(ApplicationDbContext db,
-                                                                       IQbittorrentSession session, DownloadTask task,
-                                                                       FilePlan plan, TorrentSnapshot snapshot,
-                                                                       CancellationToken ct)
+    private async Task<(bool Ready, List<(DownloadTask Owner, List<DownloadTaskFile> Files)> MissingOwnerReleases)>
+        MoveConflictingReplacementFilesAsideAsync(ApplicationDbContext db, IQbittorrentSession session,
+                                                  DownloadTask task, FilePlan plan, TorrentSnapshot snapshot,
+                                                  CancellationToken ct)
     {
-        if (snapshot.Progress < 1) return true;
+        if (snapshot.Progress < 1) return (true, []);
 
         var asideCandidates = await LoadReplacementAsideFilesAsync(db, task, ct);
-        if (asideCandidates.Count == 0) return true;
+        if (asideCandidates.Count == 0) return (true, []);
 
         var targets = plan.Paths.Values
                           .SelectMany(path => new[]
@@ -703,26 +713,37 @@ public sealed class DownloadFileService(
                           .ToHashSet(StringComparer.OrdinalIgnoreCase);
         var infoHashByOwner = asideCandidates.GroupBy(item => item.OwnerId)
                                              .ToDictionary(group => group.Key, group => group.First().InfoHash);
-        // 第一遍只确定要迁让的文件，不移动：引用检查必须先于任何一次移动。
+        // 第一遍只确定要迁让或释放的文件，不移动也不落库：引用检查必须先于任何一次移动。
         var movesByOwner =
+            new List<(DownloadTask Owner,
+                List<(ReplacementAsideEntry Entry, DownloadTaskFile File, string AbsolutePath)> Files)>();
+        var missingByOwner =
             new List<(DownloadTask Owner,
                 List<(ReplacementAsideEntry Entry, DownloadTaskFile File, string AbsolutePath)> Files)>();
         var allOwnersReady = true;
         foreach (var ownerTaskId in infoHashByOwner.Keys)
         {
             var ownerSnapshot = (await session.FindTorrentsAsync([infoHashByOwner[ownerTaskId]], ct)).SingleOrDefault();
-            if (ownerSnapshot is null) continue;
-            if (ownerSnapshot.IsMoving || ownerSnapshot.Category == QbittorrentTorrentCategory.Checking)
+            if (ownerSnapshot is { IsMoving: true } or { Category: QbittorrentTorrentCategory.Checking })
             {
                 allOwnersReady = false;
                 continue;
             }
 
-            // 迁让对象的文件操作必须经 tracked 实体执行；先完成其未确认操作再规划保留位置。
+            // 迁让或释放对象的文件操作必须经 tracked 实体执行；先完成其未确认操作再规划保留位置。
             var owner = await db.DownloadTasks.Include(value => value.Files)
                                 .SingleOrDefaultAsync(value => value.Id == ownerTaskId, ct);
             if (owner is null || owner.Files.Count == 0) continue;
-            if (HasPending(owner) && !await ExecutePendingAsync(db, session, owner, ct))
+            if (ownerSnapshot is null)
+            {
+                // 仍在提交、隔离或存在未确认文件操作的任务不能视为安全缺种，交由后续占用校验拦截。
+                if (HasPending(owner) ||
+                    DownloadRoundLayout.IsPending(owner) ||
+                    owner.IsolationState != DownloadIsolationState.None ||
+                    owner.Status is DownloadTaskStatus.PendingSubmit or DownloadTaskStatus.Submitting)
+                    continue;
+            }
+            else if (HasPending(owner) && !await ExecutePendingAsync(db, session, owner, ct))
             {
                 allOwnersReady = false;
                 continue;
@@ -748,13 +769,16 @@ public sealed class DownloadFileService(
                 }
             }
 
-            if (filesToMoveAside.Count > 0)
+            if (filesToMoveAside.Count == 0) continue;
+            if (ownerSnapshot is null)
+                missingByOwner.Add((owner, filesToMoveAside));
+            else
                 movesByOwner.Add((owner, filesToMoveAside));
         }
 
-        if (!allOwnersReady) return false;
+        if (!allOwnersReady) return (false, []);
 
-        foreach (var (owner, files) in movesByOwner)
+        foreach (var (owner, files) in movesByOwner.Concat(missingByOwner))
         {
             var asidePaths = files.Select(item => item.AbsolutePath)
                                   .ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -785,7 +809,34 @@ public sealed class DownloadFileService(
             }
         }
 
-        return allMoved;
+        if (!allMoved) return (false, []);
+
+        var releases = missingByOwner
+                      .Select(item => (item.Owner, item.Files.Select(entry => entry.File).Distinct().ToList()))
+                      .ToList();
+        return (true, releases);
+    }
+
+    private static HashSet<Guid>? ReleasedFileIdsOf(
+        IReadOnlyList<(DownloadTask Owner, List<DownloadTaskFile> Files)> releases) =>
+        releases.Count == 0
+            ? null
+            : releases.SelectMany(item => item.Files).Select(file => file.Id).ToHashSet();
+
+    private void ApplyMissingOwnerReleases(
+        DownloadTask task, IReadOnlyList<(DownloadTask Owner, List<DownloadTaskFile> Files)> releases)
+    {
+        if (releases.Count == 0) return;
+        var now = timeProvider.GetUtcNow();
+        foreach (var (owner, files) in releases)
+        foreach (var file in files)
+        {
+            var extension = Path.GetExtension(file.CurrentRelativePath);
+            file.CurrentRelativePath = RelativeDownloadPathPolicy.Normalize(
+                $".replaced/{owner.Id:N}/{task.Id:N}-{file.FileIndex}{extension}");
+            DownloadRoundLayout.PublishFile(owner, file);
+            file.UpdatedAtUtc = now;
+        }
     }
 
     /// <summary>
@@ -1737,7 +1788,8 @@ public sealed class DownloadFileService(
 
     private async Task ValidatePlanAsync(ApplicationDbContext db,   IQbittorrentSession session, DownloadTask task,
                                          FilePlan             plan, CancellationToken   ct,
-                                         HashSet<string>?     verificationMappingPaths = null)
+                                         HashSet<string>?     verificationMappingPaths = null,
+                                         HashSet<Guid>?       releasedOwnerFileIds     = null)
     {
         var snapshot = await SnapshotAsync(session, task.InfoHash, ct);
         if (snapshot.IsMoving || !SameRoot(snapshot.SavePath, DownloadRoundLayout.Root(task)))
@@ -1752,13 +1804,15 @@ public sealed class DownloadFileService(
                 throw new TargetPathOccupiedException("目标路径占用另一文件当前路径，不能安全执行改名。");
         }
 
-        await ValidateTargetOccupancyAsync(db, session, task, plan, remote, ct, verificationMappingPaths);
+        await ValidateTargetOccupancyAsync(db, session, task, plan, remote, ct, verificationMappingPaths,
+                                           releasedOwnerFileIds);
     }
 
     private async Task ValidateTargetOccupancyAsync(ApplicationDbContext               db, IQbittorrentSession session,
                                                     DownloadTask                       task, FilePlan plan,
                                                     IReadOnlyList<TorrentFileSnapshot> remote, CancellationToken ct,
-                                                    HashSet<string>?                   verificationMappingPaths = null)
+                                                    HashSet<string>?                   verificationMappingPaths = null,
+                                                    HashSet<Guid>?                     releasedOwnerFileIds     = null)
     {
         var matched = MatchRemoteFiles(task, remote, true);
         var entries = plan.Paths.ToList();
@@ -1786,13 +1840,14 @@ public sealed class DownloadFileService(
         }
 
         await ValidateKnownPathOccupancyAsync(db, session, task, targetSizes, ct, verificationMappingPaths,
-                                              retainedPaths);
+                                              retainedPaths, releasedOwnerFileIds);
     }
 
     private static async Task ValidateKnownPathOccupancyAsync(
         ApplicationDbContext db, IQbittorrentSession session, DownloadTask task,
         IReadOnlyDictionary<string, long> targetSizes, CancellationToken ct,
-        HashSet<string>? verificationMappingPaths = null, HashSet<string>? retainedPaths = null)
+        HashSet<string>? verificationMappingPaths = null, HashSet<string>? retainedPaths = null,
+        HashSet<Guid>?   releasedOwnerFileIds     = null)
     {
         var targets = targetSizes.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
 
@@ -1815,6 +1870,7 @@ public sealed class DownloadFileService(
                 throw new TargetPathOccupiedException("目标目录可能被其他尚未初始化的任务占用。");
             foreach (var file in other.Files)
             {
+                if (releasedOwnerFileIds is not null && releasedOwnerFileIds.Contains(file.Id)) continue;
                 var occupied = DownloadRoundLayout.OccupiedPaths(other, file).ToList();
                 foreach (var target in targets)
                 foreach (var path in occupied)
